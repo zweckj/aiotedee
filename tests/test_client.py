@@ -260,6 +260,88 @@ async def test_local_get_bridge_not_configured_raises():
 
 
 @pytest.mark.parametrize(
+    ("host", "deleted"),
+    [
+        ("192.168.1.1", [1, 2, 3]),
+        ("192.168.1.1:8123", [1, 3]),
+        # Home Assistant passes its own URL
+        ("http://192.168.1.1:8123", [1]),
+        ("http://192.168.1.1", [2]),
+        ("192.168.1", []),
+        ("ha.local", [6]),
+        ("HA.local", [6]),
+        ("http://ha.local:80", [6]),
+        ("[fe80::1]", [8]),
+        ("http://[fe80::1]:8123", [8]),
+        ("http://ha.local:port", []),
+    ],
+)
+async def test_cleanup_webhooks_by_host(mock_api, local_client, host, deleted):
+    """Only webhooks to exactly that host are deleted."""
+    urls = [
+        "http://192.168.1.1:8123/api/webhook/1",
+        "http://192.168.1.1/api/webhook/2",
+        "https://192.168.1.1:8123/api/webhook/3",
+        "http://192.168.1.10:8123/api/webhook/4",
+        "http://192.168.1.100:8123/api/webhook/5",
+        "http://ha.local/api/webhook/6",
+        "http://ha.local.lan/api/webhook/7?host=192.168.1.1",
+        "http://[fe80::1]:8123/api/webhook/8",
+    ]
+    mock_api.get(
+        f"{LOCAL_API_BASE}/callback",
+        payload=[{"id": i, "url": url} for i, url in enumerate(urls, 1)],
+    )
+    mock_api.delete(re.compile(".*"), status=204, body=b"", repeat=True)
+
+    await local_client.cleanup_webhooks_by_host(host)
+
+    assert [
+        int(request.url.name)
+        for _, request in mock_api.ordered_requests
+        if request.method == "DELETE"
+    ] == deleted
+
+
+async def test_cleanup_webhooks_continues_after_error(mock_api, local_client):
+    """One webhook that can't be deleted doesn't keep the others."""
+    mock_api.get(
+        f"{LOCAL_API_BASE}/callback",
+        payload=[{"id": i, "url": f"http://ha.local/{i}"} for i in (1, 2)],
+    )
+    mock_api.delete(f"{LOCAL_API_BASE}/callback/1", status=500, repeat=True)
+    mock_api.delete(f"{LOCAL_API_BASE}/callback/2", status=204, body=b"")
+
+    with pytest.raises(TedeeWebhookException):
+        await local_client.cleanup_webhooks_by_host("ha.local")
+
+    assert mock_api.ordered_requests[-1][1].url.name == "2"
+
+
+async def test_delete_webhook(mock_api, local_client):
+    mock_api.delete(f"{LOCAL_API_BASE}/callback/1", status=204, body=b"")
+    await local_client.delete_webhook(1)
+
+
+async def test_delete_missing_webhook(mock_api, local_client):
+    """A webhook that is already gone is as good as deleted."""
+    mock_api.delete(f"{LOCAL_API_BASE}/callback/1", status=404)
+    await local_client.delete_webhook(1)
+
+
+async def test_delete_webhook_failure_raises(mock_api, local_client):
+    mock_api.delete(f"{LOCAL_API_BASE}/callback/1", status=500, repeat=True)
+    with pytest.raises(TedeeWebhookException, match="Unable to delete webhook"):
+        await local_client.delete_webhook(1)
+
+
+async def test_delete_all_webhooks_failure_raises(mock_api, local_client):
+    mock_api.put(f"{LOCAL_API_BASE}/callback", status=500, repeat=True)
+    with pytest.raises(TedeeWebhookException, match="Unable to delete webhooks"):
+        await local_client.delete_webhooks()
+
+
+@pytest.mark.parametrize(
     ("plain_mode", "token_value"),
     [(True, "tok"), (False, None)],
     ids=["plain", "hashed"],

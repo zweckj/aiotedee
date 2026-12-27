@@ -9,6 +9,8 @@ import time
 from http import HTTPMethod
 from typing import Any
 
+from yarl import URL
+
 from ..const import API_LOCAL_PORT, API_LOCAL_VERSION, NUM_RETRIES
 from ..exceptions import (
     TedeeAuthException,
@@ -25,6 +27,25 @@ from ..models import TedeeBridge
 from .base import TedeeClientBase
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _is_same_host(url: str, host: str) -> bool:
+    """Return if a URL belongs to a host, which can also be a URL."""
+    try:
+        actual = URL(url)
+        expected = URL(host if "://" in host else f"//{host}")
+    except ValueError:
+        return False
+    if expected.scheme:
+        return (actual.scheme, actual.host, actual.port) == (
+            expected.scheme,
+            expected.host,
+            expected.port,
+        )
+    return actual.host == expected.host and expected.explicit_port in (
+        None,
+        actual.port,
+    )
 
 
 class TedeeLocalClient(TedeeClientBase):
@@ -144,20 +165,26 @@ class TedeeLocalClient(TedeeClientBase):
         try:
             await self._local_api_call("/callback", HTTPMethod.PUT, [])
         except TedeeDataUpdateException as ex:
-            _LOGGER.debug("Unable to delete webhooks: %s", ex)
+            raise TedeeWebhookException("Unable to delete webhooks") from ex
         _LOGGER.debug("Webhooks deleted successfully.")
 
     async def delete_webhook(self, webhook_id: int) -> None:
-        """Delete a specific webhook."""
+        """Delete a specific webhook, which may already be gone."""
         _LOGGER.debug("Deleting webhook %s", webhook_id)
         try:
             await self._local_api_call(f"/callback/{webhook_id}", HTTPMethod.DELETE)
         except TedeeDataUpdateException as ex:
-            _LOGGER.debug("Unable to delete webhook: %s", ex)
+            if not isinstance(ex.__cause__, TedeeNotFoundException):
+                raise TedeeWebhookException("Unable to delete webhook") from ex
         _LOGGER.debug("Webhook deleted successfully.")
 
     async def cleanup_webhooks_by_host(self, host: str) -> None:
-        """Delete all webhooks whose URL contains *host*."""
+        """Delete all webhooks to a host.
+
+        Args:
+            host: A host name or address, optionally with a port, or a URL. The
+                path of a URL is ignored, its scheme and port have to match.
+        """
         _LOGGER.debug("Deleting webhooks for host %s", host)
         try:
             success, result = await self._local_api_call("/callback", HTTPMethod.GET)
@@ -167,9 +194,15 @@ class TedeeLocalClient(TedeeClientBase):
         if not success or result is None:
             _LOGGER.debug("Unable to get webhooks")
             return
+        errors: list[TedeeWebhookException] = []
         for webhook in result:
-            if host in webhook["url"]:
-                await self.delete_webhook(webhook["id"])
+            if _is_same_host(webhook["url"], host):
+                try:
+                    await self.delete_webhook(webhook["id"])
+                except TedeeWebhookException as ex:
+                    errors.append(ex)
+        if errors:
+            raise errors[0]
 
     # -- Local API infrastructure ----------------------------------------------
 

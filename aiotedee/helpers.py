@@ -1,6 +1,5 @@
 """Helper functions for aiotedee."""
 
-import asyncio
 from http import HTTPStatus
 from typing import Any, Mapping
 
@@ -22,10 +21,6 @@ from .exceptions import (
 )
 
 
-# The bridge only handles one request at a time
-REQUEST_DELAY = 0.1
-
-
 async def is_personal_key_valid(
     personal_key: str,
     session: ClientSession,
@@ -44,8 +39,6 @@ async def is_personal_key_valid(
         )
     except (ClientError, TimeoutError):
         return False
-
-    await asyncio.sleep(REQUEST_DELAY)
 
     if response.status in (
         HTTPStatus.OK,
@@ -80,8 +73,6 @@ async def http_request(
         raise TedeeClientException(f"Unable to connect: {exc}") from exc
     except (ClientError, TimeoutError) as exc:
         raise TedeeNoResponseException(f"Error during http call: {exc!r}") from exc
-
-    await asyncio.sleep(REQUEST_DELAY)
 
     status_code = response.status
 

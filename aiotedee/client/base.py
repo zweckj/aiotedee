@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from abc import abstractmethod
+from asyncio import Queue, timeout
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from typing import Any, ValuesView
 
 from aiohttp import ClientSession
@@ -37,6 +39,7 @@ class TedeeClientBase:
         self._bridge_id = bridge_id
         self._locks: dict[int, TedeeLock] = {}
         self._session = session or ClientSession()
+        self._state_queues: dict[int, set[Queue[TedeeLockState]]] = {}
 
     # -- Public properties -----------------------------------------------------
 
@@ -88,32 +91,36 @@ class TedeeClientBase:
     async def unlock(self, lock_id: int) -> None:
         """Unlock a lock."""
         _LOGGER.debug("Unlock lock %s...", lock_id)
-        await self._execute_lock_operation(lock_id, "unlock?mode=3")
-        _LOGGER.debug("Unlock command successful, id: %s", lock_id)
-        await asyncio.sleep(UNLOCK_DELAY)
+        async with self._wait_for_state(lock_id, UNLOCK_DELAY, TedeeLockState.UNLOCKED):
+            await self._execute_lock_operation(lock_id, "unlock?mode=3")
+            _LOGGER.debug("Unlock command successful, id: %s", lock_id)
 
     async def lock(self, lock_id: int) -> None:
         """Lock a lock."""
         _LOGGER.debug("Lock lock %s...", lock_id)
-        await self._execute_lock_operation(lock_id, "lock")
-        _LOGGER.debug("Lock command successful, id: %s", lock_id)
-        await asyncio.sleep(LOCK_DELAY)
+        async with self._wait_for_state(lock_id, LOCK_DELAY, TedeeLockState.LOCKED):
+            await self._execute_lock_operation(lock_id, "lock")
+            _LOGGER.debug("Lock command successful, id: %s", lock_id)
 
     async def open(self, lock_id: int) -> None:
         """Unlock and pull the door latch."""
         delay = self._locks[lock_id].duration_pullspring + 1
         _LOGGER.debug("Open lock %s...", lock_id)
-        await self._execute_lock_operation(lock_id, "unlock?mode=4")
-        _LOGGER.debug("Open command successful, id: %s", lock_id)
-        await asyncio.sleep(delay)
+        async with self._wait_for_state(
+            lock_id, delay, TedeeLockState.PULLED, TedeeLockState.UNLOCKED
+        ):
+            await self._execute_lock_operation(lock_id, "unlock?mode=4")
+            _LOGGER.debug("Open command successful, id: %s", lock_id)
 
     async def pull(self, lock_id: int) -> None:
         """Pull the door latch only."""
         delay = self._locks[lock_id].duration_pullspring + 1
         _LOGGER.debug("Pull lock %s...", lock_id)
-        await self._execute_lock_operation(lock_id, "pull")
-        _LOGGER.debug("Pull command successful, id: %s", lock_id)
-        await asyncio.sleep(delay)
+        async with self._wait_for_state(
+            lock_id, delay, TedeeLockState.PULLED, TedeeLockState.UNLOCKED
+        ):
+            await self._execute_lock_operation(lock_id, "pull")
+            _LOGGER.debug("Pull command successful, id: %s", lock_id)
 
     def is_unlocked(self, lock_id: int) -> bool:
         """Return whether a lock is unlocked."""
@@ -145,9 +152,33 @@ class TedeeClientBase:
             _LOGGER.debug("Unknown webhook event: %s", event)
             return
         handler(lock, data)
-        self._locks[lock_id] = lock
+        if event == "lock-status-changed":
+            for states in self._state_queues.get(lock_id, ()):
+                states.put_nowait(lock.state)
 
     # -- Internal helpers ------------------------------------------------------
+
+    @asynccontextmanager
+    async def _wait_for_state(
+        self, lock_id: int, max_delay: float, *expected: TedeeLockState
+    ) -> AsyncIterator[None]:
+        """Wait after a command until webhooks reported the expected states.
+
+        Without webhooks, this always takes max_delay seconds. The webhook can
+        arrive before the response of the command.
+        """
+        states: Queue[TedeeLockState] = Queue()
+        queues = self._state_queues.setdefault(lock_id, set())
+        queues.add(states)
+        try:
+            yield
+            with suppress(TimeoutError):
+                async with timeout(max_delay):
+                    for state in expected:
+                        while await states.get() != state:
+                            pass
+        finally:
+            queues.discard(states)
 
     def _filter_by_bridge(self, locks: list[dict]) -> list[dict]:
         """Filter lock dicts to those belonging to the configured bridge."""

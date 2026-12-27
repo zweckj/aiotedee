@@ -83,6 +83,9 @@ class TedeeLocalClient(TedeeClientBase):
         self._local_token = local_token
         self._local_ip = local_ip
         self._api_token_mode_plain = api_token_mode_plain
+        # The bridge handles one request at a time
+        self._request_lock = asyncio.Lock()
+        self._last_token_time = 0
         self._use_local_api: bool = bool(local_token and local_ip)
         self._local_api_base: str = (
             f"http://{local_ip}:{API_LOCAL_PORT}/{API_LOCAL_VERSION}"
@@ -264,15 +267,16 @@ class TedeeLocalClient(TedeeClientBase):
         for attempt in range(1, NUM_RETRIES + 1):
             try:
                 _LOGGER.debug("Local API call: %s %s", http_method, path)
-                result = await http_request(
-                    self._local_api_base + path,
-                    http_method,
-                    self._local_api_header,
-                    self._session,
-                    self._timeout,
-                    json_data,
-                    read_json=not is_lock_command,
-                )
+                async with self._request_lock:
+                    result = await http_request(
+                        self._local_api_base + path,
+                        http_method,
+                        self._local_api_header,
+                        self._session,
+                        self._timeout,
+                        json_data,
+                        read_json=not is_lock_command,
+                    )
             except TedeeAuthException as ex:
                 if attempt == NUM_RETRIES:
                     raise TedeeLocalAuthException(
@@ -306,7 +310,9 @@ class TedeeLocalClient(TedeeClientBase):
         if self._api_token_mode_plain:
             token = self._local_token
         else:
-            ms = time.time_ns() // 1_000_000
+            # The bridge accepts every token only once
+            ms = max(time.time_ns() // 1_000_000, self._last_token_time + 1)
+            self._last_token_time = ms
             raw = f"{self._local_token}{ms}"
             token = hashlib.sha256(raw.encode()).hexdigest() + str(ms)
         return {"Content-Type": "application/json", "api_token": token}

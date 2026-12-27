@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 from contextlib import nullcontext
@@ -345,6 +346,23 @@ async def test_unanswered_lock_command(
     assert local_client.locks_dict[12345].state is state
 
 
+@pytest.mark.parametrize("method", ["open", "pull"])
+async def test_unanswered_command_reported_by_webhook(local_client, method):
+    """Webhooks can show that the latch was pulled, although it is over already."""
+    local_client._locks[1] = TedeeLock(name="L", id=1, type=2)
+
+    async def lose_answer(*_, **__):
+        for state in ("PULLING", "PULLED", "UNLOCKED"):
+            report_state(local_client, TedeeLockState[state])
+        raise TimeoutError
+
+    with patch.object(
+        ClientSession, "request", AsyncMock(side_effect=lose_answer)
+    ) as r:
+        await getattr(local_client, method)(1)
+    r.assert_awaited_once()
+
+
 async def test_unanswered_lock_command_without_state(local_client):
     """The error of the command is raised if the bridge doesn't answer at all."""
     local_client._locks[1] = TedeeLock(name="L", id=1, type=2)
@@ -486,6 +504,36 @@ async def test_cleanup_webhooks_continues_after_error(mock_api, local_client):
     assert mock_api.ordered_requests[-1][1].url.name == "2"
 
 
+@pytest.mark.parametrize(
+    ("method", "args", "expected"),
+    [
+        (
+            "update_webhooks",
+            ("http://ha.local/1",),
+            [{"url": "http://ha.local/1", "headers": []}],
+        ),
+        ("delete_webhooks", (), []),
+    ],
+)
+async def test_replace_webhooks(mock_api, local_client, method, args, expected):
+    mock_api.put(f"{LOCAL_API_BASE}/callback", payload=[])
+    await getattr(local_client, method)(*args)
+    ((_, request),) = mock_api.ordered_requests
+    assert json.loads(request.captured_body) == expected
+
+
+async def test_update_webhooks_failure_raises(mock_api, local_client):
+    mock_api.put(f"{LOCAL_API_BASE}/callback", status=500, repeat=True)
+    with pytest.raises(TedeeWebhookException, match="Unable to update webhooks"):
+        await local_client.update_webhooks("http://ha.local/1")
+
+
+async def test_cleanup_webhooks_without_list(mock_api, local_client):
+    """Not knowing the webhooks is no reason to fail, there may be none to delete."""
+    mock_api.get(f"{LOCAL_API_BASE}/callback", status=500, repeat=True)
+    await local_client.cleanup_webhooks_by_host("ha.local")
+
+
 async def test_register_webhook(mock_api, local_client):
     mock_api.post(f"{LOCAL_API_BASE}/callback", payload={"id": 7})
     assert await local_client.register_webhook("http://ha.local/1") == 7
@@ -539,26 +587,73 @@ async def test_delete_all_webhooks_failure_raises(mock_api, local_client):
         await local_client.delete_webhooks()
 
 
+async def test_token(mock_api, local_client):
+    """The token is sent as a hash with the current time in milliseconds."""
+    mock_api.get(f"{LOCAL_API_BASE}/callback", payload=[])
+    with patch(
+        "aiotedee.client.local.time.time_ns", return_value=1_700_000_000_000_000_000
+    ):
+        await local_client.get_webhooks()
+    ((_, request),) = mock_api.ordered_requests
+    timestamp = "1700000000000"
+    expected = hashlib.sha256(f"tok{timestamp}".encode()).hexdigest() + timestamp
+    assert request.headers["api_token"] == expected
+
+
+async def test_plain_token(mock_api):
+    """The token can be sent as it is, if the bridge is set up like that."""
+    mock_api.get(f"{LOCAL_API_BASE}/callback", payload=[])
+    async with TedeeLocalClient(
+        local_token="tok", local_ip=LOCAL_HOST, api_token_mode_plain=True
+    ) as client:
+        await client.get_webhooks()
+    ((_, request),) = mock_api.ordered_requests
+    assert request.headers["api_token"] == "tok"
+
+
+@pytest.mark.parametrize("config", [{"local_token": ""}, {"local_ip": ""}])
 @pytest.mark.parametrize(
-    ("plain_mode", "token_value"),
-    [(True, "tok"), (False, None)],
-    ids=["plain", "hashed"],
+    ("method", "args", "error"),
+    [
+        ("get_locks", (), TedeeClientException),
+        ("lock", (1,), TedeeClientException),
+        ("get_local_bridge", (), TedeeClientException),
+        ("get_webhooks", (), TedeeWebhookException),
+        ("update_webhooks", ("http://ha.local",), TedeeWebhookException),
+        ("delete_webhook", (1,), TedeeWebhookException),
+    ],
 )
-def test_local_api_header_token_mode(local_client, plain_mode, token_value):
-    local_client._api_token_mode_plain = plain_mode
-    header = local_client._local_api_header
-    if token_value:
-        assert header["api_token"] == token_value
-    else:
-        # Hashed mode: sha256hex + timestamp digits → always > 64 chars
-        assert len(header["api_token"]) > 64
+async def test_not_configured_raises(mock_api, config, method, args, error):
+    options = {"local_token": "tok", "local_ip": LOCAL_HOST, **config}
+    async with TedeeLocalClient(**options) as client:
+        with pytest.raises(error, match="Local API not configured"):
+            await getattr(client, method)(*args)
+    assert not mock_api.ordered_requests
 
 
-async def test_local_api_header_no_token_returns_empty():
-    session = ClientSession()
-    client = TedeeLocalClient(local_token="", local_ip=LOCAL_HOST, session=session)
-    assert client._local_api_header == {}
-    await session.close()
+def test_unknown_option_raises():
+    with pytest.raises(TypeError, match="timout"):
+        TedeeLocalClient(local_token="tok", local_ip=LOCAL_HOST, timout=1)
+
+
+async def test_rejected_token_is_tried_again(mock_api, local_client):
+    """A bridge sometimes rejects a valid token for a moment (core#190260)."""
+    mock_api.get(f"{LOCAL_API_BASE}/callback", status=401, repeat=2)
+    mock_api.get(f"{LOCAL_API_BASE}/callback", payload=[])
+    assert await local_client.get_webhooks() == []
+
+
+@pytest.mark.parametrize(
+    ("response", "cause"),
+    [
+        ({"status": 500}, "Status code 500"),
+        ({"body": "<html>", "content_type": "text/html"}, "Invalid response"),
+    ],
+)
+async def test_error_has_its_cause(mock_api, local_client, response, cause):
+    mock_api.get(f"{LOCAL_API_BASE}/lock", repeat=True, **response)
+    with pytest.raises(TedeeDataUpdateException, match=f"/lock: .*{cause}"):
+        await local_client.get_locks()
 
 
 # =============================================================================
@@ -627,3 +722,12 @@ async def test_cloud_lock_sends_correct_url(mock_api, cloud_client):
     cloud_client._locks[1] = TedeeLock(name="L", id=1, type=2)
     mock_api.post(f"{API_URL_LOCK}1/operation/lock", payload=None)
     await cloud_client.lock(1)
+
+
+async def test_cloud_unanswered_command(mock_api, cloud_client):
+    """The state is checked if the cloud doesn't answer."""
+    cloud_client._locks[12345] = TedeeLock(name="L", id=12345, type=2)
+    mock_api.get(API_URL_SYNC, payload={"result": [LOCK_CLOUD_JSON]})
+    mock_api.post(f"{API_URL_LOCK}12345/operation/lock", exception=True, repeat=True)
+    await cloud_client.lock(12345)
+    assert cloud_client.locks_dict[12345].is_locked

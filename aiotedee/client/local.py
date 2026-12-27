@@ -6,6 +6,8 @@ import asyncio
 import hashlib
 import logging
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from http import HTTPMethod
 from typing import Any
 
@@ -24,24 +26,10 @@ from ..exceptions import (
     TedeeWebhookException,
 )
 from ..helpers import http_request
-from ..models import TedeeBridge, TedeeLockState
+from ..models import TedeeBridge
 from .base import TedeeClientBase
 
 _LOGGER = logging.getLogger(__name__)
-
-
-# The states that a lock only has after it got a command. An unlocked lock doesn't
-# tell if its latch was pulled.
-_EXECUTED_STATES = {
-    "lock": {TedeeLockState.LOCKING, TedeeLockState.LOCKED},
-    "unlock?mode=3": {TedeeLockState.UNLOCKING, TedeeLockState.UNLOCKED},
-    "unlock?mode=4": {
-        TedeeLockState.UNLOCKING,
-        TedeeLockState.PULLING,
-        TedeeLockState.PULLED,
-    },
-    "pull": {TedeeLockState.PULLING, TedeeLockState.PULLED},
-}
 
 
 def _is_same_host(url: str, host: str) -> bool:
@@ -61,6 +49,15 @@ def _is_same_host(url: str, host: str) -> bool:
         None,
         actual.port,
     )
+
+
+@contextmanager
+def _webhook_errors(action: str) -> Iterator[None]:
+    """Raise errors of the local API as webhook errors."""
+    try:
+        yield
+    except (TedeeClientException, TedeeDataUpdateException) as ex:
+        raise TedeeWebhookException(f"Unable to {action}: {ex}") from ex
 
 
 class TedeeLocalClient(TedeeClientBase):
@@ -86,7 +83,6 @@ class TedeeLocalClient(TedeeClientBase):
         # The bridge handles one request at a time
         self._request_lock = asyncio.Lock()
         self._last_token_time = 0
-        self._use_local_api: bool = bool(local_token and local_ip)
         self._local_api_base: str = (
             f"http://{local_ip}:{API_LOCAL_PORT}/{API_LOCAL_VERSION}"
         )
@@ -94,55 +90,22 @@ class TedeeLocalClient(TedeeClientBase):
     # -- Transport implementations ---------------------------------------------
 
     async def _fetch_locks(self) -> list[dict[str, Any]]:
-        success, result = await self._local_api_call("/lock", HTTPMethod.GET)
-        if not success or result is None:
-            raise TedeeClientException("No data returned from local API")
-        locks: list[dict[str, Any]] = result
+        locks: list[dict[str, Any]] = await self._local_api_call(
+            "/lock", HTTPMethod.GET
+        )
         return locks
 
-    async def _fetch_sync(self) -> tuple[list[dict[str, Any]], bool]:
-        success, result = await self._local_api_call("/lock", HTTPMethod.GET)
-        if not success or result is None:
-            raise TedeeClientException("No data returned from local API")
-        return result, True  # is_local = True
-
-    async def _execute_lock_operation(
-        self,
-        lock_id: int,
-        action: str,
-    ) -> None:
-        path = f"/lock/{lock_id}/{action}"
-        try:
-            success, _ = await self._local_api_call(
-                path, HTTPMethod.POST, is_lock_command=True
-            )
-        except TedeeNoResponseException:
-            if not await self._was_executed(lock_id, action):
-                raise
-            _LOGGER.debug("Bridge did not answer, but lock %s executed it", lock_id)
-            return
-        if not success:
-            raise TedeeClientException(
-                f"Local lock operation failed for lock {lock_id}"
-            )
-
-    async def _was_executed(self, lock_id: int, action: str) -> bool:
-        """Return if the state of the lock shows that it executed a command."""
-        try:
-            await self.sync()
-        except TedeeException:
-            return False
-        lock = self._locks.get(lock_id)
-        return lock is not None and lock.state in _EXECUTED_STATES[action]
+    async def _execute_lock_operation(self, lock_id: int, action: str) -> None:
+        await self._local_api_call(
+            f"/lock/{lock_id}/{action}", HTTPMethod.POST, is_lock_command=True
+        )
 
     # -- Local-only: bridge ----------------------------------------------------
 
     async def get_local_bridge(self) -> TedeeBridge:
         """Get bridge information from the local API."""
-        if not self._use_local_api:
-            raise TedeeClientException("Local API not configured.")
-        success, result = await self._local_api_call("/bridge", HTTPMethod.GET)
-        if not success or not result:
+        result = await self._local_api_call("/bridge", HTTPMethod.GET)
+        if not result:
             raise TedeeClientException("Unable to get local bridge")
         return TedeeBridge.from_api_response(result)
 
@@ -152,26 +115,17 @@ class TedeeLocalClient(TedeeClientBase):
         self, webhook_url: str, headers_bridge_sends: list[dict[str, str]] | None = None
     ) -> None:
         """Overwrite all webhooks with a single one."""
-        _LOGGER.debug("Updating webhooks to %s", webhook_url)
         data = [{"url": webhook_url, "headers": headers_bridge_sends or []}]
-        await self._local_api_call("/callback", HTTPMethod.PUT, data)
-        _LOGGER.debug("Webhooks updated successfully.")
+        with _webhook_errors("update webhooks"):
+            await self._local_api_call("/callback", HTTPMethod.PUT, data)
 
     async def register_webhook(
         self, webhook_url: str, headers_bridge_sends: list[dict[str, str]] | None = None
     ) -> int:
         """Register a webhook and return the webhook ID."""
-        _LOGGER.debug("Registering webhook %s", webhook_url)
         data = {"url": webhook_url, "headers": headers_bridge_sends or []}
-        try:
-            success, result = await self._local_api_call(
-                "/callback", HTTPMethod.POST, data
-            )
-        except TedeeDataUpdateException as ex:
-            raise TedeeWebhookException("Unable to register webhook") from ex
-        if not success:
-            raise TedeeWebhookException("Unable to register webhook")
-        _LOGGER.debug("Webhook registered successfully.")
+        with _webhook_errors("register webhook"):
+            result = await self._local_api_call("/callback", HTTPMethod.POST, data)
 
         if isinstance(result, dict) and "id" in result:
             return int(result["id"])
@@ -183,37 +137,19 @@ class TedeeLocalClient(TedeeClientBase):
 
     async def get_webhooks(self) -> list[dict[str, Any]]:
         """Get all registered webhooks."""
-        _LOGGER.debug("Getting webhooks...")
-        try:
-            success, result = await self._local_api_call("/callback", HTTPMethod.GET)
-        except TedeeDataUpdateException as ex:
-            raise TedeeWebhookException("Unable to get webhooks") from ex
-        if not success or result is None:
-            raise TedeeWebhookException("Unable to get webhooks")
-        _LOGGER.debug("Webhooks retrieved successfully.")
-        webhooks: list[dict[str, Any]] = result
-        return webhooks
+        with _webhook_errors("get webhooks"):
+            result = await self._local_api_call("/callback", HTTPMethod.GET)
+        return result or []
 
     async def delete_webhooks(self) -> None:
         """Delete all webhooks."""
-        _LOGGER.debug("Deleting webhooks...")
-        try:
+        with _webhook_errors("delete webhooks"):
             await self._local_api_call("/callback", HTTPMethod.PUT, [])
-        except TedeeDataUpdateException as ex:
-            raise TedeeWebhookException("Unable to delete webhooks") from ex
-        _LOGGER.debug("Webhooks deleted successfully.")
 
     async def delete_webhook(self, webhook_id: int) -> None:
         """Delete a specific webhook, which may already be gone."""
-        _LOGGER.debug("Deleting webhook %s", webhook_id)
-        try:
+        with _webhook_errors("delete webhook"), suppress(TedeeNotFoundException):
             await self._local_api_call(f"/callback/{webhook_id}", HTTPMethod.DELETE)
-        except TedeeNotFoundException:
-            _LOGGER.debug("Webhook %s was already deleted", webhook_id)
-        except TedeeDataUpdateException as ex:
-            raise TedeeWebhookException("Unable to delete webhook") from ex
-        else:
-            _LOGGER.debug("Webhook deleted successfully.")
 
     async def cleanup_webhooks_by_host(self, host: str) -> None:
         """Delete all webhooks to a host.
@@ -224,15 +160,12 @@ class TedeeLocalClient(TedeeClientBase):
         """
         _LOGGER.debug("Deleting webhooks for host %s", host)
         try:
-            success, result = await self._local_api_call("/callback", HTTPMethod.GET)
-        except TedeeDataUpdateException as ex:
-            _LOGGER.debug("Unable to get webhooks: %s", ex)
-            return
-        if not success or result is None:
-            _LOGGER.debug("Unable to get webhooks")
+            webhooks = await self.get_webhooks()
+        except TedeeWebhookException as ex:
+            _LOGGER.debug("Not deleting any webhooks: %s", ex)
             return
         errors: list[TedeeWebhookException] = []
-        for webhook in result:
+        for webhook in webhooks:
             if _is_same_host(webhook["url"], host):
                 try:
                     await self.delete_webhook(webhook["id"])
@@ -249,66 +182,54 @@ class TedeeLocalClient(TedeeClientBase):
         http_method: str,
         json_data: Any = None,
         is_lock_command: bool = False,
-    ) -> tuple[bool, Any | None]:
-        """Call the local bridge API with retries.
+    ) -> Any:
+        """Call the local bridge API with retries, and return the JSON it sends.
 
-        The bridge refuses requests while it or the lock is busy. A lock command
-        without an answer is not sent again, as it may have been executed: the
-        door could open a second time. The caller has to check the state instead.
-
-        Returns:
-            A tuple of (success, response_data).
+        The bridge refuses requests while it or the lock is busy, and sometimes a
+        valid token. A lock command without an answer is not sent again, as it may
+        have been executed: the door could open a second time. The caller has to
+        check the state instead.
         """
-        if not self._use_local_api:
-            return False, None
+        if not self._local_token or not self._local_ip:
+            raise TedeeClientException("Local API not configured.")
 
         no_retry: tuple[type[TedeeException], ...] = (TedeeNotFoundException,)
         if is_lock_command:
             no_retry += (TedeeNoResponseException,)
 
-        for attempt in range(1, NUM_RETRIES + 1):
+        attempt = 1
+        while True:
+            _LOGGER.debug("Local API call: %s %s", http_method, path)
             try:
-                _LOGGER.debug("Local API call: %s %s", http_method, path)
                 async with self._request_lock:
-                    result = await http_request(
+                    return await http_request(
                         self._local_api_base + path,
                         http_method,
-                        self._local_api_header,
+                        self._create_headers(),
                         self._session,
                         self._timeout,
                         json_data,
                         read_json=not is_lock_command,
                     )
+            except no_retry:
+                raise
             except TedeeAuthException as ex:
                 if attempt == NUM_RETRIES:
                     raise TedeeLocalAuthException(
                         "Local API authentication failed."
                     ) from ex
-                _LOGGER.debug("Local API authentication failed.")
-            except no_retry:
-                raise
+                _LOGGER.debug("Local API authentication failed, retrying")
             except (TedeeClientException, TedeeRateLimitException) as ex:
                 if attempt == NUM_RETRIES:
                     raise TedeeDataUpdateException(
-                        f"Error while calling local API endpoint {path}."
+                        f"Error while calling local API endpoint {path}: {ex}"
                     ) from ex
-                _LOGGER.debug(
-                    "Error calling local API %s, retrying. Error: %s",
-                    path,
-                    type(ex).__name__,
-                    exc_info=True,
-                )
-            else:
-                return True, result
+                _LOGGER.debug("Error calling local API %s, retrying: %r", path, ex)
+            attempt += 1
             await asyncio.sleep(0.5)
 
-        return False, None
-
-    @property
-    def _local_api_header(self) -> dict[str, str]:
-        """Build the local API authentication header."""
-        if not self._local_token:
-            return {}
+    def _create_headers(self) -> dict[str, str]:
+        """Create the headers of a request, with a new token."""
         if self._api_token_mode_plain:
             token = self._local_token
         else:

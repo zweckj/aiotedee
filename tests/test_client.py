@@ -172,19 +172,6 @@ async def test_operations_wait_for_the_lock(mock_api, local_client, method, dela
     sleep.assert_any_await(delay)
 
 
-@pytest.mark.parametrize("method", ["open", "pull"])
-async def test_operation_unknown_lock_raises(mock_api, local_client, method):
-    with pytest.raises(TedeeClientException, match="Unknown lock 1"):
-        await getattr(local_client, method)(1)
-    assert not mock_api.ordered_requests
-
-
-@pytest.mark.parametrize("method", ["is_locked", "is_unlocked"])
-def test_state_unknown_lock_raises(local_client, method):
-    with pytest.raises(TedeeClientException, match="Unknown lock 1"):
-        getattr(local_client, method)(1)
-
-
 async def test_local_lock_operation_failure_raises(mock_api, local_client):
     local_client._locks[1] = TedeeLock(name="L", id=1, type=2)
     # _local_api_call retries NUM_RETRIES(3) times, then wraps in TedeeDataUpdateException

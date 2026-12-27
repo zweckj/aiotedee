@@ -7,6 +7,8 @@ from .exceptions import (
     TedeeDataUpdateException,
     TedeeException,
     TedeeLocalAuthException,
+    TedeeNoResponseException,
+    TedeeNotFoundException,
     TedeeRateLimitException,
     TedeeWebhookException,
 )
@@ -31,6 +33,8 @@ __all__ = [
     "TedeeDataUpdateException",
     "TedeeException",
     "TedeeLocalAuthException",
+    "TedeeNoResponseException",
+    "TedeeNotFoundException",
     "TedeeRateLimitException",
     "TedeeWebhookException",
 ]

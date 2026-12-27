@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
+from contextlib import nullcontext
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -66,7 +68,7 @@ def sleep():
 def test_filter_by_bridge(local_client, bridge_id, locks, expected_ids):
     local_client._bridge_id = bridge_id
     result = local_client._filter_by_bridge(locks)
-    assert [l["connectedToId"] for l in result] == expected_ids
+    assert [lock["connectedToId"] for lock in result] == expected_ids
 
 
 def test_webhook_dispatches_lock_status_changed(local_client):
@@ -452,6 +454,36 @@ async def test_cleanup_webhooks_continues_after_error(mock_api, local_client):
         await local_client.cleanup_webhooks_by_host("ha.local")
 
     assert mock_api.ordered_requests[-1][1].url.name == "2"
+
+
+async def test_register_webhook(mock_api, local_client):
+    mock_api.post(f"{LOCAL_API_BASE}/callback", payload={"id": 7})
+    assert await local_client.register_webhook("http://ha.local/1") == 7
+    ((_, request),) = mock_api.ordered_requests
+    assert json.loads(request.captured_body) == {
+        "url": "http://ha.local/1",
+        "headers": [],
+    }
+
+
+@pytest.mark.parametrize("url", ["http://ha.local/1", "http://ha.local/2"])
+async def test_register_webhook_without_id(mock_api, local_client, url):
+    """The ID is looked up if the bridge doesn't return it."""
+    mock_api.post(f"{LOCAL_API_BASE}/callback", status=204, body=b"")
+    mock_api.get(f"{LOCAL_API_BASE}/callback", payload=[{"id": 7, "url": url}])
+    expected = (
+        nullcontext()
+        if url == "http://ha.local/1"
+        else pytest.raises(TedeeWebhookException, match="id not found")
+    )
+    with expected:
+        assert await local_client.register_webhook("http://ha.local/1") == 7
+
+
+async def test_register_webhook_failure_raises(mock_api, local_client):
+    mock_api.post(f"{LOCAL_API_BASE}/callback", status=500, repeat=True)
+    with pytest.raises(TedeeWebhookException, match="Unable to register"):
+        await local_client.register_webhook("http://ha.local/1")
 
 
 async def test_delete_webhook(mock_api, local_client):

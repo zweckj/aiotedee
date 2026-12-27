@@ -173,9 +173,9 @@ class TedeeClientBase:
 
     # -- Webhooks (parsing only; management methods live in TedeeLocalClient) --
 
-    def parse_webhook_message(self, message: dict) -> None:
+    def parse_webhook_message(self, message: dict[str, Any]) -> None:
         """Parse a webhook message sent from the bridge."""
-        event = message.get("event")
+        event = message.get("event", "")
         data = message.get("data")
 
         if data is None:
@@ -224,7 +224,7 @@ class TedeeClientBase:
         except KeyError as ex:
             raise TedeeClientException(f"Unknown lock {lock_id}") from ex
 
-    def _filter_by_bridge(self, locks: list[dict]) -> list[dict]:
+    def _filter_by_bridge(self, locks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Filter lock dicts to those belonging to the configured bridge."""
         if not self._bridge_id:
             return locks
@@ -238,11 +238,11 @@ class TedeeClientBase:
     # -- Abstract transport methods (subclasses must implement) ----------------
 
     @abstractmethod
-    async def _fetch_locks(self) -> list[dict]:
+    async def _fetch_locks(self) -> list[dict[str, Any]]:
         """Fetch raw lock data from the API."""
 
     @abstractmethod
-    async def _fetch_sync(self) -> tuple[list[dict], bool]:
+    async def _fetch_sync(self) -> tuple[list[dict[str, Any]], bool]:
         """Fetch sync data. Returns ``(data, is_local)``."""
 
     @abstractmethod

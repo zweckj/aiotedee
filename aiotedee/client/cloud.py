@@ -31,7 +31,7 @@ class TedeeCloudClient(TedeeClientBase):
 
     # -- Transport implementations ---------------------------------------------
 
-    async def _fetch_locks(self) -> list[dict]:
+    async def _fetch_locks(self) -> list[dict[str, Any]]:
         r = await http_request(
             API_URL_LOCK,
             HTTPMethod.GET,
@@ -39,9 +39,10 @@ class TedeeCloudClient(TedeeClientBase):
             self._session,
             self._timeout,
         )
-        return r["result"] if isinstance(r, dict) else r
+        locks: list[dict[str, Any]] = r["result"] if isinstance(r, dict) else r
+        return locks
 
-    async def _fetch_sync(self) -> tuple[list[dict], bool]:
+    async def _fetch_sync(self) -> tuple[list[dict[str, Any]], bool]:
         r = await http_request(
             API_URL_SYNC,
             HTTPMethod.GET,

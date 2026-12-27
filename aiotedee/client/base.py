@@ -7,7 +7,8 @@ from abc import abstractmethod
 from asyncio import Queue, timeout
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
-from typing import Any, ValuesView
+from types import TracebackType
+from typing import Any, Self, ValuesView
 
 from aiohttp import ClientSession
 
@@ -38,8 +39,25 @@ class TedeeClientBase:
         self._timeout = timeout
         self._bridge_id = bridge_id
         self._locks: dict[int, TedeeLock] = {}
+        self._owns_session = session is None
         self._session = session or ClientSession()
         self._state_queues: dict[int, set[Queue[TedeeLockState]]] = {}
+
+    async def close(self) -> None:
+        """Close the session, unless it was passed to the client."""
+        if self._owns_session:
+            await self._session.close()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        await self.close()
 
     # -- Public properties -----------------------------------------------------
 

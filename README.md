@@ -57,7 +57,7 @@ await client.delete_webhook(webhook_id)
 
 ### Errors
 
-All errors are a `TedeeException`. A command is sent again if the bridge refused it, for example because a lock is busy. It is not sent again if the bridge did not answer, as the lock may already have executed it. The error is then raised, and `client.sync()` tells the actual state.
+All errors are a `TedeeException`. A command is sent again if the bridge refused it, for example because a lock is busy. It is not sent again if the bridge did not answer, as the lock may already have executed it. The client then checks the state of the lock, and only raises an error if that doesn't show that the lock executed it. For a pull that can be uncertain, as the lock may be done already.
 
 ## Cloud API
 

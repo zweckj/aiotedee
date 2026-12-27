@@ -7,6 +7,14 @@ class TedeeClientException(TedeeException):
     """General Tedee client exception."""
 
 
+class TedeeNotFoundException(TedeeClientException):
+    """The lock or webhook does not exist."""
+
+
+class TedeeNoResponseException(TedeeClientException):
+    """A request was sent, but not answered, so it may have been executed."""
+
+
 class TedeeAuthException(TedeeException):
     """Authentication exception against remote API."""
 

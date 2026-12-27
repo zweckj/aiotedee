@@ -15,6 +15,8 @@ from ..exceptions import (
     TedeeClientException,
     TedeeDataUpdateException,
     TedeeLocalAuthException,
+    TedeeNoResponseException,
+    TedeeNotFoundException,
     TedeeRateLimitException,
     TedeeWebhookException,
 )
@@ -70,7 +72,9 @@ class TedeeLocalClient(TedeeClientBase):
         action: str,
     ) -> None:
         path = f"/lock/{lock_id}/{action}"
-        success, _ = await self._local_api_call(path, HTTPMethod.POST)
+        success, _ = await self._local_api_call(
+            path, HTTPMethod.POST, is_lock_command=True
+        )
         if not success:
             raise TedeeClientException(
                 f"Local lock operation failed for lock {lock_id}"
@@ -170,9 +174,17 @@ class TedeeLocalClient(TedeeClientBase):
     # -- Local API infrastructure ----------------------------------------------
 
     async def _local_api_call(
-        self, path: str, http_method: str, json_data: Any = None
+        self,
+        path: str,
+        http_method: str,
+        json_data: Any = None,
+        is_lock_command: bool = False,
     ) -> tuple[bool, Any | None]:
         """Call the local bridge API with retries.
+
+        The bridge refuses requests while it or the lock is busy. A lock command
+        without an answer is not sent again, as it may have been executed: the
+        door could open a second time.
 
         Returns:
             A tuple of (success, response_data).
@@ -190,6 +202,7 @@ class TedeeLocalClient(TedeeClientBase):
                     self._session,
                     self._timeout,
                     json_data,
+                    read_json=not is_lock_command,
                 )
             except TedeeAuthException as ex:
                 if attempt == NUM_RETRIES:
@@ -198,7 +211,11 @@ class TedeeLocalClient(TedeeClientBase):
                     ) from ex
                 _LOGGER.debug("Local API authentication failed.")
             except (TedeeClientException, TedeeRateLimitException) as ex:
-                if attempt == NUM_RETRIES:
+                if (
+                    attempt == NUM_RETRIES
+                    or isinstance(ex, TedeeNotFoundException)
+                    or (is_lock_command and isinstance(ex, TedeeNoResponseException))
+                ):
                     raise TedeeDataUpdateException(
                         f"Error while calling local API endpoint {path}."
                     ) from ex

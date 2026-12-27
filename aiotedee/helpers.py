@@ -4,12 +4,20 @@ import asyncio
 from http import HTTPStatus
 from typing import Any, Mapping
 
-from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout
+from aiohttp import (
+    ClientConnectorError,
+    ClientError,
+    ClientResponse,
+    ClientSession,
+    ClientTimeout,
+)
 
 from .const import API_URL_DEVICE, TIMEOUT
 from .exceptions import (
     TedeeAuthException,
     TedeeClientException,
+    TedeeNoResponseException,
+    TedeeNotFoundException,
     TedeeRateLimitException,
 )
 
@@ -55,6 +63,7 @@ async def http_request(
     session: ClientSession,
     timeout: int = TIMEOUT,
     json_data: Any = None,
+    read_json: bool = True,
 ) -> Any:
     """HTTP request wrapper."""
 
@@ -67,8 +76,10 @@ async def http_request(
             timeout=ClientTimeout(total=timeout),
         )
         await response.read()
+    except ClientConnectorError as exc:
+        raise TedeeClientException(f"Unable to connect: {exc}") from exc
     except (ClientError, TimeoutError) as exc:
-        raise TedeeClientException(f"Error during http call: {exc!r}") from exc
+        raise TedeeNoResponseException(f"Error during http call: {exc!r}") from exc
 
     await asyncio.sleep(REQUEST_DELAY)
 
@@ -80,13 +91,13 @@ async def http_request(
         HTTPStatus.ACCEPTED,
         HTTPStatus.NO_CONTENT,
     ):
-        return await _read_json(response)
+        return await _read_json(response) if read_json else None
     if status_code == HTTPStatus.UNAUTHORIZED:
         raise TedeeAuthException("Authentication failed.")
     if status_code == HTTPStatus.TOO_MANY_REQUESTS:
         raise TedeeRateLimitException("Tedee API Rate Limit.")
     if status_code == HTTPStatus.NOT_FOUND:
-        raise TedeeClientException("Resource not found.")
+        raise TedeeNotFoundException("Resource not found.")
     if status_code == HTTPStatus.NOT_ACCEPTABLE:
         raise TedeeClientException("Request not acceptable.")
     if status_code == HTTPStatus.CONFLICT:

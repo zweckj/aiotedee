@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import re
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from aiohttp import ClientSession
+from aiohttp import ClientConnectorError, ClientSession, ServerDisconnectedError
 
 from aiotedee import (
     TedeeClientException,
@@ -183,6 +183,67 @@ async def test_operation_unknown_lock_raises(mock_api, local_client, method):
 def test_state_unknown_lock_raises(local_client, method):
     with pytest.raises(TedeeClientException, match="Unknown lock 1"):
         getattr(local_client, method)(1)
+
+
+@pytest.mark.parametrize("method", ["lock", "unlock", "open", "pull"])
+@pytest.mark.parametrize("error", [TimeoutError(), ServerDisconnectedError()])
+async def test_unanswered_lock_command_is_not_repeated(local_client, method, error):
+    """The command may have been executed, repeating it could open the door again."""
+    local_client._locks[1] = TedeeLock(name="L", id=1, type=2)
+    with (
+        patch.object(ClientSession, "request", AsyncMock(side_effect=error)) as request,
+        pytest.raises(TedeeDataUpdateException),
+    ):
+        await getattr(local_client, method)(1)
+    request.assert_awaited_once()
+
+
+@pytest.mark.parametrize("status", [401, 406, 409, 429, 500])
+async def test_refused_lock_command_is_repeated(mock_api, local_client, status):
+    """The bridge refuses commands while it or the lock is busy."""
+    url = f"{LOCAL_API_BASE}/lock/1/lock"
+    mock_api.post(url, status=status, repeat=2)
+    mock_api.post(url, status=204, body=b"")
+    await local_client.lock(1)
+    assert len(mock_api.ordered_requests) == 3
+
+
+async def test_lock_command_is_repeated_if_connecting_fails(local_client):
+    """The bridge isn't always reachable at the first attempt (core#113681)."""
+    error = ClientConnectorError(Mock(), OSError("unreachable"))
+    response = Mock(status=204, read=AsyncMock(return_value=b""))
+    with patch.object(
+        ClientSession, "request", AsyncMock(side_effect=[error, error, response])
+    ) as request:
+        await local_client.lock(1)
+    assert request.await_count == 3
+
+
+async def test_accepted_lock_command_ignores_body(mock_api, local_client):
+    """An accepted command is not a failure because of its response."""
+    mock_api.post(f"{LOCAL_API_BASE}/lock/1/lock", body="OK", content_type="text/plain")
+    await local_client.lock(1)
+    assert len(mock_api.ordered_requests) == 1
+
+
+async def test_unanswered_read_is_repeated(local_client):
+    response = Mock(
+        status=200,
+        read=AsyncMock(return_value=b"[]"),
+        json=AsyncMock(return_value=[]),
+    )
+    with patch.object(
+        ClientSession, "request", AsyncMock(side_effect=[TimeoutError(), response])
+    ) as request:
+        assert await local_client.get_webhooks() == []
+    assert request.await_count == 2
+
+
+async def test_unknown_lock_is_not_repeated(mock_api, local_client):
+    mock_api.post(f"{LOCAL_API_BASE}/lock/1/lock", status=404, repeat=True)
+    with pytest.raises(TedeeDataUpdateException):
+        await local_client.lock(1)
+    assert len(mock_api.ordered_requests) == 1
 
 
 async def test_local_lock_operation_failure_raises(mock_api, local_client):

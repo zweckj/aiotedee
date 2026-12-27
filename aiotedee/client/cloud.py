@@ -64,6 +64,7 @@ class TedeeCloudClient(TedeeClientBase):
             self._cloud_headers,
             self._session,
             self._timeout,
+            read_json=False,
         )
 
     # -- Cloud-only methods ----------------------------------------------------

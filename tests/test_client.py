@@ -386,6 +386,29 @@ async def test_unanswered_command_without_state_of_lock(
         await getattr(local_client, method)(1)
 
 
+@pytest.mark.parametrize(
+    "sync",
+    [
+        {"payload": []},
+        {"payload": [{**LOCK_LOCAL_JSON, "id": 1, "state": 2}]},
+        {"status": 500},
+    ],
+    ids=["lock_missing", "already_done", "failed"],
+)
+async def test_unanswered_command_reported_during_sync(mock_api, local_client, sync):
+    """A webhook that arrives while the locks are synced confirms the command."""
+    local_client._locks[1] = TedeeLock(name="L", id=1, type=2)
+
+    def report_pull(*_, **__):
+        for state in ("PULLING", "PULLED", "UNLOCKED"):
+            report_state(local_client, TedeeLockState[state])
+        return CallbackResult(**sync)
+
+    mock_api.post(f"{LOCAL_API_BASE}/lock/1/pull", exception=True, repeat=True)
+    mock_api.get(f"{LOCAL_API_BASE}/lock", callback=report_pull, repeat=True)
+    await local_client.pull(1)
+
+
 async def test_unanswered_lock_command_without_state(local_client):
     """The error of the command is raised if the bridge doesn't answer at all."""
     local_client._locks[1] = TedeeLock(name="L", id=1, type=2)

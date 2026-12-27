@@ -18,3 +18,6 @@ UNLOCK_DELAY = 5
 LOCK_DELAY = 5
 
 NUM_RETRIES = 3
+
+# Pause between two requests to the bridge, in seconds
+LOCAL_REQUEST_DISTANCE = 0.1

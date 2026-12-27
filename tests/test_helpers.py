@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, call, patch
+from unittest.mock import patch
 
 import pytest
 from aiohttp import ClientError, ClientPayloadError, ClientResponse, ClientSession
@@ -91,15 +91,6 @@ async def test_http_request_error_while_reading(mock_api, session):
         pytest.raises(TedeeClientException),
     ):
         await http_request("http://test/api", "GET", {}, session)
-
-
-async def test_requests_are_spaced_out(mock_api, session):
-    """The bridge can only handle one request at a time, so this pause is needed."""
-    mock_api.get("http://test/api", payload={})
-    with patch("aiotedee.helpers.asyncio.sleep", AsyncMock()) as sleep:
-        await http_request("http://test/api", "GET", {}, session)
-
-    assert sleep.await_args_list[0] == call(0.1)
 
 
 # -- is_personal_key_valid -----------------------------------------------------

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from aiohttp import ClientConnectorError, ClientSession, ServerDisconnectedError
+from aiointercept import CallbackResult
 
 from aiotedee import (
     TedeeClientException,
@@ -21,14 +23,24 @@ from aiotedee.exceptions import TedeeDataUpdateException
 from .conftest import BRIDGE_JSON, LOCAL_API_BASE, LOCAL_HOST, LOCK_CLOUD_JSON, LOCK_LOCAL_JSON
 
 
+# The pauses of the client are patched out
+real_sleep = asyncio.sleep
+
+
 @pytest.fixture(autouse=True)
-def _no_sleep():
-    """Prevent real asyncio.sleep delays in lock operations."""
-    with (
-        patch("aiotedee.client.base.asyncio.sleep", new_callable=AsyncMock),
-        patch("aiotedee.client.local.asyncio.sleep", new_callable=AsyncMock),
-    ):
-        yield
+def operation_timeout():
+    """Don't wait for locks without webhooks, returns how long it would take."""
+    with patch(
+        "aiotedee.client.base.timeout", side_effect=lambda _: asyncio.timeout(0)
+    ) as mock:
+        yield mock
+
+
+@pytest.fixture(autouse=True)
+def sleep():
+    """Skip the pauses between requests."""
+    with patch("aiotedee.client.local.asyncio.sleep", AsyncMock()) as mock:
+        yield mock
 
 
 # =============================================================================
@@ -163,13 +175,102 @@ async def test_local_lock_operations(mock_api, local_client, method, expected_pa
 @pytest.mark.parametrize(
     ("method", "delay"), [("lock", 5), ("unlock", 5), ("open", 8), ("pull", 8)]
 )
-async def test_operations_wait_for_the_lock(mock_api, local_client, method, delay):
+async def test_operations_wait_for_the_lock(
+    mock_api, local_client, operation_timeout, method, delay
+):
     """Home Assistant refreshes right after a command, so the lock has to be done."""
     local_client._locks[1] = TedeeLock(name="L", id=1, type=2, duration_pullspring=7)
     mock_api.post(re.compile(".*"), status=204, body=b"")
-    with patch("aiotedee.client.base.asyncio.sleep", AsyncMock()) as sleep:
-        await getattr(local_client, method)(1)
-    sleep.assert_any_await(delay)
+    await getattr(local_client, method)(1)
+    operation_timeout.assert_called_once_with(delay)
+
+
+def report_state(client, state, lock_id=1):
+    """Send the webhook of a new lock state."""
+    client.parse_webhook_message({
+        "event": "lock-status-changed",
+        "data": {"deviceId": lock_id, "state": state.value},
+    })
+
+
+@pytest.mark.parametrize(
+    ("method", "states"),
+    [
+        ("lock", [TedeeLockState.LOCKING, TedeeLockState.LOCKED]),
+        ("unlock", [TedeeLockState.UNLOCKING, TedeeLockState.UNLOCKED]),
+        ("unlock", [TedeeLockState.PULLING, TedeeLockState.PULLED]),
+        (
+            "open",
+            [
+                TedeeLockState.UNLOCKING,
+                TedeeLockState.UNLOCKED,
+                TedeeLockState.PULLED,
+                TedeeLockState.UNLOCKED,
+            ],
+        ),
+        (
+            "pull",
+            [TedeeLockState.PULLING, TedeeLockState.PULLED, TedeeLockState.UNLOCKED],
+        ),
+    ],
+)
+async def test_operations_finish_with_webhook(
+    mock_api, local_client, operation_timeout, method, states
+):
+    """A webhook with the final state ends the wait, but none before that."""
+    operation_timeout.side_effect = asyncio.timeout
+    for lock_id in (1, 2):
+        local_client._locks[lock_id] = TedeeLock(name="L", id=lock_id, type=2)
+    mock_api.post(re.compile(".*"), status=204, body=b"")
+    operation = asyncio.create_task(getattr(local_client, method)(1))
+    while not operation_timeout.called:
+        await real_sleep(0.001)
+
+    for state in states:
+        report_state(local_client, state, lock_id=2)
+    for state in states:
+        await real_sleep(0)
+        assert not operation.done()
+        report_state(local_client, state)
+
+    async with asyncio.timeout(1):
+        await operation
+
+
+async def test_webhook_before_response(mock_api, local_client, operation_timeout):
+    """The bridge can report the state before it answers the command."""
+    operation_timeout.side_effect = asyncio.timeout
+    local_client._locks[1] = TedeeLock(name="L", id=1, type=2)
+
+    async def answer(*_, **__):
+        report_state(local_client, TedeeLockState.LOCKED)
+        return CallbackResult(status=204)
+
+    mock_api.post(f"{LOCAL_API_BASE}/lock/1/lock", callback=answer)
+    async with asyncio.timeout(1):
+        await local_client.lock(1)
+
+
+async def test_bridge_gets_one_request_at_a_time(mock_api, local_client, sleep):
+    """The bridge can't handle more, and needs a pause in between."""
+    running = 0
+
+    async def answer(*_, **__):
+        nonlocal running
+        running += 1
+        assert running == 1
+        await real_sleep(0.01)
+        running -= 1
+        return CallbackResult(payload=[])
+
+    mock_api.get(f"{LOCAL_API_BASE}/callback", callback=answer, repeat=True)
+
+    await local_client.get_webhooks()
+    sleep.assert_not_awaited()
+
+    await asyncio.gather(*(local_client.get_webhooks() for _ in range(3)))
+    assert sleep.await_count == 3
+    assert all(0 < call.args[0] <= 0.1 for call in sleep.await_args_list)
 
 
 @pytest.mark.parametrize("method", ["open", "pull"])

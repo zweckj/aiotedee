@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from abc import abstractmethod
+from asyncio import Event, timeout
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from typing import Any, ValuesView
 
 from aiohttp import ClientSession
@@ -15,6 +17,32 @@ from ..models import TedeeLock, TedeeLockState
 from ..webhook import WEBHOOK_HANDLERS
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class _StateWaiter:
+    """Wait until webhooks reported that a lock went through the given states."""
+
+    def __init__(self, *steps: set[TedeeLockState]) -> None:
+        self._steps = list(steps)
+        self._done = Event()
+
+    def update(self, state: TedeeLockState) -> None:
+        """Handle a reported state."""
+        if self._steps and state in self._steps[0]:
+            self._steps.pop(0)
+        if not self._steps:
+            self._done.set()
+
+    async def wait(self, max_delay: float) -> None:
+        """Wait for the states, or for the longest time the lock should need."""
+        with suppress(TimeoutError):
+            async with timeout(max_delay):
+                await self._done.wait()
+
+
+_LOCKED = {TedeeLockState.LOCKED}
+_UNLOCKED = {TedeeLockState.UNLOCKED}
+_PULLED = {TedeeLockState.PULLED}
 
 
 class TedeeClientBase:
@@ -37,6 +65,7 @@ class TedeeClientBase:
         self._bridge_id = bridge_id
         self._locks: dict[int, TedeeLock] = {}
         self._session = session or ClientSession()
+        self._state_waiters: dict[int, set[_StateWaiter]] = {}
 
     # -- Public properties -----------------------------------------------------
 
@@ -88,32 +117,33 @@ class TedeeClientBase:
     async def unlock(self, lock_id: int) -> None:
         """Unlock a lock."""
         _LOGGER.debug("Unlock lock %s...", lock_id)
-        await self._execute_lock_operation(lock_id, "unlock?mode=3")
-        _LOGGER.debug("Unlock command successful, id: %s", lock_id)
-        await asyncio.sleep(UNLOCK_DELAY)
+        # with automatic pull spring, the lock also pulls when it is unlocked
+        async with self._wait_for_state(lock_id, UNLOCK_DELAY, _UNLOCKED | _PULLED):
+            await self._execute_lock_operation(lock_id, "unlock?mode=3")
+            _LOGGER.debug("Unlock command successful, id: %s", lock_id)
 
     async def lock(self, lock_id: int) -> None:
         """Lock a lock."""
         _LOGGER.debug("Lock lock %s...", lock_id)
-        await self._execute_lock_operation(lock_id, "lock")
-        _LOGGER.debug("Lock command successful, id: %s", lock_id)
-        await asyncio.sleep(LOCK_DELAY)
+        async with self._wait_for_state(lock_id, LOCK_DELAY, _LOCKED):
+            await self._execute_lock_operation(lock_id, "lock")
+            _LOGGER.debug("Lock command successful, id: %s", lock_id)
 
     async def open(self, lock_id: int) -> None:
         """Unlock and pull the door latch."""
         delay = self._get_lock(lock_id).duration_pullspring + 1
         _LOGGER.debug("Open lock %s...", lock_id)
-        await self._execute_lock_operation(lock_id, "unlock?mode=4")
-        _LOGGER.debug("Open command successful, id: %s", lock_id)
-        await asyncio.sleep(delay)
+        async with self._wait_for_state(lock_id, delay, _PULLED, _UNLOCKED):
+            await self._execute_lock_operation(lock_id, "unlock?mode=4")
+            _LOGGER.debug("Open command successful, id: %s", lock_id)
 
     async def pull(self, lock_id: int) -> None:
         """Pull the door latch only."""
         delay = self._get_lock(lock_id).duration_pullspring + 1
         _LOGGER.debug("Pull lock %s...", lock_id)
-        await self._execute_lock_operation(lock_id, "pull")
-        _LOGGER.debug("Pull command successful, id: %s", lock_id)
-        await asyncio.sleep(delay)
+        async with self._wait_for_state(lock_id, delay, _PULLED, _UNLOCKED):
+            await self._execute_lock_operation(lock_id, "pull")
+            _LOGGER.debug("Pull command successful, id: %s", lock_id)
 
     def is_unlocked(self, lock_id: int) -> bool:
         """Return whether a lock is unlocked."""
@@ -145,9 +175,29 @@ class TedeeClientBase:
             _LOGGER.debug("Unknown webhook event: %s", event)
             return
         handler(lock, data)
-        self._locks[lock_id] = lock
+        if event == "lock-status-changed":
+            for waiter in self._state_waiters.get(lock_id, ()):
+                waiter.update(lock.state)
 
     # -- Internal helpers ------------------------------------------------------
+
+    @asynccontextmanager
+    async def _wait_for_state(
+        self, lock_id: int, max_delay: float, *steps: set[TedeeLockState]
+    ) -> AsyncIterator[None]:
+        """Wait after a command until the lock is done.
+
+        Without webhooks, this always takes max_delay seconds. The webhook can
+        arrive before the response of the command.
+        """
+        waiter = _StateWaiter(*steps)
+        waiters = self._state_waiters.setdefault(lock_id, set())
+        waiters.add(waiter)
+        try:
+            yield
+            await waiter.wait(max_delay)
+        finally:
+            waiters.discard(waiter)
 
     def _get_lock(self, lock_id: int) -> TedeeLock:
         """Return a lock that was already retrieved."""

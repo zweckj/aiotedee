@@ -268,25 +268,26 @@ async def test_webhook_before_response(mock_api, local_client, operation_timeout
 
 
 async def test_bridge_gets_one_request_at_a_time(mock_api, local_client, sleep):
-    """The bridge can't handle more, and needs a pause in between."""
+    """The bridge can't handle more, and accepts every token only once."""
     running = 0
+    tokens = set()
 
-    async def answer(*_, **__):
+    async def answer(_, *, headers, **__):
         nonlocal running
         running += 1
         assert running == 1
+        tokens.add(headers["api_token"])
         await real_sleep(0.01)
         running -= 1
         return CallbackResult(payload=[])
 
     mock_api.get(f"{LOCAL_API_BASE}/callback", callback=answer, repeat=True)
 
-    await local_client.get_webhooks()
-    sleep.assert_not_awaited()
+    with patch("aiotedee.client.local.time.time_ns", return_value=10**18):
+        await asyncio.gather(*(local_client.get_webhooks() for _ in range(3)))
 
-    await asyncio.gather(*(local_client.get_webhooks() for _ in range(3)))
-    assert sleep.await_count == 3
-    assert all(0 < call.args[0] <= 0.1 for call in sleep.await_args_list)
+    assert len(tokens) == 3
+    sleep.assert_not_awaited()
 
 
 @pytest.mark.parametrize("method", ["lock", "unlock", "open", "pull"])

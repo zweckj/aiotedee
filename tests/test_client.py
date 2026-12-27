@@ -17,7 +17,7 @@ from aiotedee.client import TedeeCloudClient, TedeeLocalClient
 from aiotedee.const import API_URL_BRIDGE, API_URL_LOCK, API_URL_SYNC
 from aiotedee.exceptions import TedeeDataUpdateException
 
-from .conftest import BRIDGE_JSON, LOCAL_API_BASE, LOCK_CLOUD_JSON, LOCK_LOCAL_JSON
+from .conftest import BRIDGE_JSON, LOCAL_API_BASE, LOCAL_HOST, LOCK_CLOUD_JSON, LOCK_LOCAL_JSON
 
 
 @pytest.fixture(autouse=True)
@@ -203,7 +203,7 @@ def test_local_api_header_token_mode(local_client, plain_mode, token_value):
 async def test_local_api_header_no_token_returns_empty():
     session = ClientSession()
     client = TedeeLocalClient(
-        local_token="", local_ip="192.168.1.1", session=session
+        local_token="", local_ip=LOCAL_HOST, session=session
     )
     assert client._local_api_header == {}
     await session.close()

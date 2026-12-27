@@ -41,20 +41,25 @@ _LOCK = _Command(
     {TedeeLockState.LOCKING, TedeeLockState.LOCKED},
     (TedeeLockState.LOCKED,),
 )
+_PULL_STATES = {
+    TedeeLockState.PULLING,
+    TedeeLockState.PULLED,
+    TedeeLockState.UNPULLING,
+}
 _UNLOCK = _Command(
     "unlock?mode=3",
-    {TedeeLockState.UNLOCKING, TedeeLockState.UNLOCKED},
+    {TedeeLockState.UNLOCKING, TedeeLockState.UNLOCKED, *_PULL_STATES},
     (TedeeLockState.UNLOCKED,),
 )
 # Being unlocked doesn't tell if the latch was pulled
 _OPEN = _Command(
     "unlock?mode=4",
-    {TedeeLockState.UNLOCKING, TedeeLockState.PULLING, TedeeLockState.PULLED},
+    {TedeeLockState.UNLOCKING, *_PULL_STATES},
     (TedeeLockState.PULLED, TedeeLockState.UNLOCKED),
 )
 _PULL = _Command(
     "pull",
-    {TedeeLockState.PULLING, TedeeLockState.PULLED},
+    _PULL_STATES,
     (TedeeLockState.PULLED, TedeeLockState.UNLOCKED),
 )
 
@@ -215,9 +220,11 @@ class TedeeClientBase:
         updated: set[int] = set()
         with suppress(TedeeException):
             updated = await self._sync_locks()
-        # Without an update, the state can be one that the caller expects already
-        if lock_id in updated and self._locks[lock_id].state in command.executed:
-            return True
+        # Otherwise the state can be older than the command, or set by the caller
+        if lock_id in updated:
+            lock = self._locks[lock_id]
+            if lock.is_connected and lock.state in command.executed:
+                return True
         # Webhooks can also arrive during the sync
         return was_reported()
 

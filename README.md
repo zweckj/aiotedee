@@ -12,45 +12,63 @@ pip install aiotedee
 
 ### Locally
 
-```python
-pipenv install -e .
-# or
-python3 setup.py install
+```
+pip install -e ".[dev]"
 ```
 
-## Try it out
+## Local API
 
-- Generate personal key. Instructions: https://tedee-tedee-api-doc.readthedocs-hosted.com/en/latest/howtos/authenticate.html#personal-access-key
-  Minimal scopes required for enable integration are:
-  - Devices.Read
-  - Lock.Operate
-- with `example.py`: Create a file `config.json` next to `example.py`:
-
-```json
-{
-  "personalToken": "<your token>"
-}
-```
-
-cd into the directory of those to files and run
-
-```
-python example.py
-```
-
-- Initiate an instance of `TedeeClient`
+`TedeeLocalClient` talks to a Tedee bridge in your network. Enable the local API of the bridge in the Tedee app to get its token.
 
 ```python
-from aiotedee import TedeeClient
+import asyncio
 
-pk = "<your PersonalKey>"
-# through init
-client = TedeeClient(pk) # is initialized with no locks
-client.get_locks() # get the locks
+from aiotedee import TedeeLocalClient
 
-# through classmethod
-# will initialize directly with all locks you have
-client = await TedeeClient.create(pk)
+
+async def main() -> None:
+    async with TedeeLocalClient(
+        local_token="<your local token>", local_ip="<IP address of the bridge>"
+    ) as client:
+        await client.get_locks()
+        for lock in client.locks:
+            print(lock.id, lock.name, lock.state.name)
+            await client.lock(lock.id)
+
+        await client.sync()  # update the state of all locks
+
+
+asyncio.run(main())
 ```
 
-- the locks are avialable in a dictionary `client.locks_dict` with the key of the dict being the serial number of each lock, or in a list `client.locks`
+The locks are available as `client.locks`, or as `client.locks_dict` with the ID of the lock as key.
+
+Locking and unlocking takes a few seconds. `lock()`, `unlock()`, `open()` and `pull()` return once a webhook reported that the lock is done, or without webhooks after the time a lock usually needs.
+
+### Webhooks
+
+The bridge can report changes to a URL. Pass the JSON it sends to `client.parse_webhook_message()` to update the locks.
+
+```python
+webhook_id = await client.register_webhook("http://192.168.1.2:8123/tedee")
+...
+await client.delete_webhook(webhook_id)
+```
+
+### Errors
+
+All errors are a `TedeeException`. A command is sent again if the bridge refused it, for example because a lock is busy. It is not sent again if the bridge did not answer, as the lock may already have executed it. The error is then raised, and `client.sync()` tells the actual state.
+
+## Cloud API
+
+`TedeeCloudClient` uses the Tedee cloud. It needs a [personal access key](https://tedee-tedee-api-doc.readthedocs-hosted.com/en/latest/howtos/authenticate.html#personal-access-key) with at least the scopes `Devices.Read` and `Lock.Operate`.
+
+```python
+from aiotedee import TedeeCloudClient
+
+async with TedeeCloudClient(personal_token="<your personal key>") as client:
+    bridges = await client.get_bridges()
+    await client.get_locks()
+```
+
+Both clients also accept an existing aiohttp `session`, which they do not close.

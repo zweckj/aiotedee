@@ -13,18 +13,18 @@ async def main():
     ip = data["ip"]
     local_token = data["localToken"]
 
-    client = TedeeLocalClient(local_ip=ip, local_token=local_token)
-    await client.get_locks()
-    await client.sync()
+    async with TedeeLocalClient(local_ip=ip, local_token=local_token) as client:
+        await client.get_locks()
+        await client.sync()
 
-    for lock in client.locks:
-        print("----------------------------------------------")
-        print(f"Lock name: {lock.name}")
-        print(f"Lock id: {lock.id}")
-        print(f"Lock Battery: {lock.battery_level}")
-        print(f"Is Locked: {lock.is_locked}")
-        print(f"Is Unlocked: {lock.is_unlocked}")
-        await client.unlock(lock.id)
+        for lock in client.locks:
+            print("----------------------------------------------")
+            print(f"Lock name: {lock.name}")
+            print(f"Lock id: {lock.id}")
+            print(f"Lock Battery: {lock.battery_level}")
+            print(f"Is Locked: {lock.is_locked}")
+            print(f"Is Unlocked: {lock.is_unlocked}")
+            await client.unlock(lock.id)
 
 
 asyncio.run(main())

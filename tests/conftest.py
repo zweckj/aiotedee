@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+
 import pytest
 from aiohttp import ClientSession
-from aioresponses import aioresponses
+from aiointercept import aiointercept
 
 from aiotedee import TedeeLock, TedeeLockState
 from aiotedee.client import TedeeCloudClient, TedeeLocalClient
@@ -56,17 +58,19 @@ BRIDGE_JSON = {
     "name": "My Bridge",
 }
 
-LOCAL_API_BASE = "http://192.168.1.1:80/v1.0"
+# Not an IP address: those are not mocked, so requests would leave the machine
+LOCAL_HOST = "bridge.test"
+LOCAL_API_BASE = f"http://{LOCAL_HOST}/v1.0"
 
 
 # -- Fixtures ------------------------------------------------------------------
 
 
 @pytest.fixture
-def mock_api():
-    """Yield an aioresponses context for mocking aiohttp calls."""
-    with aioresponses() as m:
-        yield m
+async def mock_api() -> AsyncIterator[aiointercept]:
+    """Mock the HTTP API, requests without a registered response fail."""
+    async with aiointercept(mock_external_urls=True) as mock:
+        yield mock
 
 
 @pytest.fixture
@@ -93,7 +97,7 @@ async def local_client():
     session = ClientSession()
     client = TedeeLocalClient(
         local_token="tok",
-        local_ip="192.168.1.1",
+        local_ip=LOCAL_HOST,
         session=session,
     )
     yield client

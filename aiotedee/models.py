@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import IntEnum
+from typing import Any
 
 from mashumaro.mixins.dict import DataClassDictMixin
 
@@ -82,7 +83,7 @@ def _safe_door_state(value: int) -> TedeeDoorState:
 
 
 def _parse_lock_properties(
-    data: dict,
+    data: dict[str, Any],
 ) -> tuple[TedeeLockState, int | None, bool, int, TedeeDoorState]:
     """Extract lock state properties from an API response.
 
@@ -106,9 +107,9 @@ def _parse_lock_properties(
     return state, battery_level, is_charging, state_change_result, door_state
 
 
-def _parse_pull_spring_settings(data: dict) -> tuple[bool, bool, int]:
+def _parse_pull_spring_settings(data: dict[str, Any]) -> tuple[bool, bool, int]:
     """Extract pull-spring settings from an API response."""
-    device_settings: dict = data.get("deviceSettings") or {}
+    device_settings: dict[str, Any] = data.get("deviceSettings") or {}
     duration = device_settings.get("pullSpringDuration")
     return (
         bool(device_settings.get("pullSpringEnabled", False)),
@@ -140,7 +141,10 @@ class TedeeLock(DataClassDictMixin):
     @property
     def type_name(self) -> str:
         """Return the human-readable type of the lock."""
-        _names = {TedeeDeviceType.LOCK_PRO: "Tedee PRO", TedeeDeviceType.LOCK_GO: "Tedee GO"}
+        _names = {
+            TedeeDeviceType.LOCK_PRO: "Tedee PRO",
+            TedeeDeviceType.LOCK_GO: "Tedee GO",
+        }
         return _names.get(self.type, "Unknown Model")
 
     @property
@@ -159,7 +163,7 @@ class TedeeLock(DataClassDictMixin):
         return self.state_change_result == 1
 
     @classmethod
-    def from_api_response(cls, data: dict) -> TedeeLock:
+    def from_api_response(cls, data: dict[str, Any]) -> TedeeLock:
         """Create a TedeeLock from an API response dict (cloud or local)."""
         state, battery, charging, change_result, door = _parse_lock_properties(data)
         pullspring, auto_pull, duration = _parse_pull_spring_settings(data)
@@ -180,7 +184,7 @@ class TedeeLock(DataClassDictMixin):
         )
 
     def update_from_api_response(
-        self, data: dict, *, include_settings: bool = False
+        self, data: dict[str, Any], *, include_settings: bool = False
     ) -> None:
         """Update this lock in-place from an API response dict."""
         state, battery, charging, change_result, door = _parse_lock_properties(data)
@@ -209,7 +213,7 @@ class TedeeBridge(DataClassDictMixin):
     name: str
 
     @classmethod
-    def from_api_response(cls, data: dict) -> TedeeBridge:
+    def from_api_response(cls, data: dict[str, Any]) -> TedeeBridge:
         """Create a TedeeBridge from an API response dict."""
         return cls(
             id=data.get("id", 0),

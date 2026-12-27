@@ -89,7 +89,10 @@ def test_from_api_response(payload):
 def test_from_api_response_detects_jammed(payload, jammed_key):
     """Cloud uses stateChangeResult=1, local uses jammed=1 — both detected."""
     if "lockProperties" in payload:
-        modified = {**payload, "lockProperties": {**payload["lockProperties"], jammed_key: 1}}
+        modified = {
+            **payload,
+            "lockProperties": {**payload["lockProperties"], jammed_key: 1},
+        }
     else:
         modified = {**payload, jammed_key: 1}
     lock = TedeeLock.from_api_response(modified)

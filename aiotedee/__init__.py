@@ -7,10 +7,18 @@ from .exceptions import (
     TedeeDataUpdateException,
     TedeeException,
     TedeeLocalAuthException,
+    TedeeNoResponseException,
+    TedeeNotFoundException,
     TedeeRateLimitException,
     TedeeWebhookException,
 )
-from .models import TedeeBridge, TedeeDeviceType, TedeeDoorState, TedeeLock, TedeeLockState
+from .models import (
+    TedeeBridge,
+    TedeeDeviceType,
+    TedeeDoorState,
+    TedeeLock,
+    TedeeLockState,
+)
 
 __all__ = [
     "TedeeBridge",
@@ -25,6 +33,8 @@ __all__ = [
     "TedeeDataUpdateException",
     "TedeeException",
     "TedeeLocalAuthException",
+    "TedeeNoResponseException",
+    "TedeeNotFoundException",
     "TedeeRateLimitException",
     "TedeeWebhookException",
 ]

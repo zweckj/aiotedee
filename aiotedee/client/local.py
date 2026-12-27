@@ -93,13 +93,14 @@ class TedeeLocalClient(TedeeClientBase):
 
     # -- Transport implementations ---------------------------------------------
 
-    async def _fetch_locks(self) -> list[dict]:
+    async def _fetch_locks(self) -> list[dict[str, Any]]:
         success, result = await self._local_api_call("/lock", HTTPMethod.GET)
         if not success or result is None:
             raise TedeeClientException("No data returned from local API")
-        return result
+        locks: list[dict[str, Any]] = result
+        return locks
 
-    async def _fetch_sync(self) -> tuple[list[dict], bool]:
+    async def _fetch_sync(self) -> tuple[list[dict[str, Any]], bool]:
         success, result = await self._local_api_call("/lock", HTTPMethod.GET)
         if not success or result is None:
             raise TedeeClientException("No data returned from local API")
@@ -148,7 +149,7 @@ class TedeeLocalClient(TedeeClientBase):
     # -- Local-only: webhook management ----------------------------------------
 
     async def update_webhooks(
-        self, webhook_url: str, headers_bridge_sends: list | None = None
+        self, webhook_url: str, headers_bridge_sends: list[dict[str, str]] | None = None
     ) -> None:
         """Overwrite all webhooks with a single one."""
         _LOGGER.debug("Updating webhooks to %s", webhook_url)
@@ -157,7 +158,7 @@ class TedeeLocalClient(TedeeClientBase):
         _LOGGER.debug("Webhooks updated successfully.")
 
     async def register_webhook(
-        self, webhook_url: str, headers_bridge_sends: list | None = None
+        self, webhook_url: str, headers_bridge_sends: list[dict[str, str]] | None = None
     ) -> int:
         """Register a webhook and return the webhook ID."""
         _LOGGER.debug("Registering webhook %s", webhook_url)
@@ -173,11 +174,11 @@ class TedeeLocalClient(TedeeClientBase):
         _LOGGER.debug("Webhook registered successfully.")
 
         if isinstance(result, dict) and "id" in result:
-            return result["id"]
+            return int(result["id"])
 
         for webhook in await self.get_webhooks():
             if webhook["url"] == webhook_url:
-                return webhook["id"]
+                return int(webhook["id"])
         raise TedeeWebhookException("Webhook id not found")
 
     async def get_webhooks(self) -> list[dict[str, Any]]:
@@ -190,7 +191,8 @@ class TedeeLocalClient(TedeeClientBase):
         if not success or result is None:
             raise TedeeWebhookException("Unable to get webhooks")
         _LOGGER.debug("Webhooks retrieved successfully.")
-        return result
+        webhooks: list[dict[str, Any]] = result
+        return webhooks
 
     async def delete_webhooks(self) -> None:
         """Delete all webhooks."""

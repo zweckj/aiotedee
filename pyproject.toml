@@ -1,6 +1,6 @@
 [project]
 name = "aiotedee"
-version = "0.3.0"
+version = "0.3.1"
 license = "MIT"
 description = "A package to interact with Tedee locks using asyncio"
 readme = "README.md"
@@ -33,6 +33,8 @@ Documentation = "https://github.com/zweckj/aiotedee"
 [project.optional-dependencies]
 dev = [
     "aiointercept == 1.0.0",
+    "mypy == 2.5.0",
+    "ruff == 0.15.15",
     "covdefaults == 2.3.0",
     "coverage == 7.6.7",
     "syrupy == 4.7.2",
@@ -45,3 +47,7 @@ dev = [
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.mypy]
+packages = ["aiotedee"]
+strict = true

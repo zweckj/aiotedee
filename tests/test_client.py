@@ -277,6 +277,40 @@ async def test_webhook_before_response(mock_api, local_client, operation_timeout
         await local_client.lock(1)
 
 
+@pytest.mark.parametrize(
+    ("method", "synced", "reported"),
+    [
+        ("lock", "LOCKED", []),
+        ("lock", "LOCKING", ["LOCKED"]),
+        ("unlock", "UNLOCKED", []),
+        ("open", "PULLED", ["UNLOCKED"]),
+        ("open", "UNPULLING", ["UNLOCKED"]),
+        ("pull", "PULLING", ["UNPULLING", "UNLOCKED"]),
+    ],
+)
+async def test_unanswered_command_finishes_from_synced_state(
+    mock_api, local_client, operation_timeout, method, synced, reported
+):
+    """The synced state counts as progress, so only the rest is waited for."""
+    operation_timeout.side_effect = asyncio.timeout
+    local_client._locks[1] = TedeeLock(name="L", id=1, type=2)
+    lock = {**LOCK_LOCAL_JSON, "id": 1, "state": TedeeLockState[synced].value}
+    mock_api.get(f"{LOCAL_API_BASE}/lock", payload=[lock])
+    mock_api.post(
+        re.compile(rf"{LOCAL_API_BASE}/lock/1/.*"), exception=True, repeat=True
+    )
+    operation = asyncio.create_task(getattr(local_client, method)(1))
+    while not operation_timeout.called:
+        await real_sleep(0.001)
+    for state in reported:
+        await real_sleep(0)
+        assert not operation.done()
+        report_state(local_client, TedeeLockState[state])
+
+    async with asyncio.timeout(1):
+        await operation
+
+
 async def test_bridge_gets_one_request_at_a_time(mock_api, local_client, sleep):
     """The bridge can't handle more, and accepts every token only once."""
     running = 0

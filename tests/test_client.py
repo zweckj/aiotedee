@@ -19,7 +19,7 @@ from aiotedee import (
 )
 from aiotedee.client import TedeeCloudClient, TedeeLocalClient
 from aiotedee.const import API_URL_BRIDGE, API_URL_LOCK, API_URL_SYNC
-from aiotedee.exceptions import TedeeDataUpdateException
+from aiotedee.exceptions import TedeeDataUpdateException, TedeeNoResponseException
 
 from .conftest import BRIDGE_JSON, LOCAL_API_BASE, LOCAL_HOST, LOCK_CLOUD_JSON, LOCK_LOCAL_JSON
 
@@ -342,7 +342,7 @@ async def test_unanswered_lock_command_without_state(local_client):
     local_client._locks[1] = TedeeLock(name="L", id=1, type=2)
     with (
         patch.object(ClientSession, "request", AsyncMock(side_effect=TimeoutError)),
-        pytest.raises(TedeeDataUpdateException, match="/lock/1/lock"),
+        pytest.raises(TedeeNoResponseException),
     ):
         await local_client.lock(1)
 

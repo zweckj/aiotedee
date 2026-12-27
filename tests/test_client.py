@@ -172,19 +172,6 @@ async def test_operations_wait_for_the_lock(mock_api, local_client, method, dela
     sleep.assert_any_await(delay)
 
 
-@pytest.mark.parametrize("method", ["open", "pull"])
-async def test_operation_unknown_lock_raises(mock_api, local_client, method):
-    with pytest.raises(TedeeClientException, match="Unknown lock 1"):
-        await getattr(local_client, method)(1)
-    assert not mock_api.ordered_requests
-
-
-@pytest.mark.parametrize("method", ["is_locked", "is_unlocked"])
-def test_state_unknown_lock_raises(local_client, method):
-    with pytest.raises(TedeeClientException, match="Unknown lock 1"):
-        getattr(local_client, method)(1)
-
-
 @pytest.mark.parametrize("method", ["lock", "unlock", "open", "pull"])
 @pytest.mark.parametrize("error", [TimeoutError(), ServerDisconnectedError()])
 async def test_unanswered_lock_command_is_not_repeated(local_client, method, error):

@@ -20,11 +20,6 @@ from ..webhook import WEBHOOK_HANDLERS
 _LOGGER = logging.getLogger(__name__)
 
 
-_LOCKED = {TedeeLockState.LOCKED}
-_UNLOCKED = {TedeeLockState.UNLOCKED}
-_PULLED = {TedeeLockState.PULLED}
-
-
 class TedeeClientBase:
     """Base class with shared state management and business logic.
 
@@ -114,15 +109,14 @@ class TedeeClientBase:
     async def unlock(self, lock_id: int) -> None:
         """Unlock a lock."""
         _LOGGER.debug("Unlock lock %s...", lock_id)
-        # with automatic pull spring, the lock also pulls when it is unlocked
-        async with self._wait_for_state(lock_id, UNLOCK_DELAY, _UNLOCKED | _PULLED):
+        async with self._wait_for_state(lock_id, UNLOCK_DELAY, TedeeLockState.UNLOCKED):
             await self._execute_lock_operation(lock_id, "unlock?mode=3")
             _LOGGER.debug("Unlock command successful, id: %s", lock_id)
 
     async def lock(self, lock_id: int) -> None:
         """Lock a lock."""
         _LOGGER.debug("Lock lock %s...", lock_id)
-        async with self._wait_for_state(lock_id, LOCK_DELAY, _LOCKED):
+        async with self._wait_for_state(lock_id, LOCK_DELAY, TedeeLockState.LOCKED):
             await self._execute_lock_operation(lock_id, "lock")
             _LOGGER.debug("Lock command successful, id: %s", lock_id)
 
@@ -130,7 +124,9 @@ class TedeeClientBase:
         """Unlock and pull the door latch."""
         delay = self._locks[lock_id].duration_pullspring + 1
         _LOGGER.debug("Open lock %s...", lock_id)
-        async with self._wait_for_state(lock_id, delay, _PULLED, _UNLOCKED):
+        async with self._wait_for_state(
+            lock_id, delay, TedeeLockState.PULLED, TedeeLockState.UNLOCKED
+        ):
             await self._execute_lock_operation(lock_id, "unlock?mode=4")
             _LOGGER.debug("Open command successful, id: %s", lock_id)
 
@@ -138,7 +134,9 @@ class TedeeClientBase:
         """Pull the door latch only."""
         delay = self._locks[lock_id].duration_pullspring + 1
         _LOGGER.debug("Pull lock %s...", lock_id)
-        async with self._wait_for_state(lock_id, delay, _PULLED, _UNLOCKED):
+        async with self._wait_for_state(
+            lock_id, delay, TedeeLockState.PULLED, TedeeLockState.UNLOCKED
+        ):
             await self._execute_lock_operation(lock_id, "pull")
             _LOGGER.debug("Pull command successful, id: %s", lock_id)
 
@@ -180,9 +178,9 @@ class TedeeClientBase:
 
     @asynccontextmanager
     async def _wait_for_state(
-        self, lock_id: int, max_delay: float, *steps: set[TedeeLockState]
+        self, lock_id: int, max_delay: float, *expected: TedeeLockState
     ) -> AsyncIterator[None]:
-        """Wait after a command until webhooks reported a state of every step.
+        """Wait after a command until webhooks reported the expected states.
 
         Without webhooks, this always takes max_delay seconds. The webhook can
         arrive before the response of the command.
@@ -194,8 +192,8 @@ class TedeeClientBase:
             yield
             with suppress(TimeoutError):
                 async with timeout(max_delay):
-                    for step in steps:
-                        while await states.get() not in step:
+                    for state in expected:
+                        while await states.get() != state:
                             pass
         finally:
             queues.discard(states)

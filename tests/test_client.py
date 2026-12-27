@@ -224,7 +224,6 @@ def report_state(client, state, lock_id=1):
     [
         ("lock", [TedeeLockState.LOCKING, TedeeLockState.LOCKED]),
         ("unlock", [TedeeLockState.UNLOCKING, TedeeLockState.UNLOCKED]),
-        ("unlock", [TedeeLockState.PULLING, TedeeLockState.PULLED]),
         (
             "open",
             [

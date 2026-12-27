@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from abc import abstractmethod
-from asyncio import Event, timeout
+from asyncio import Queue, timeout
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from types import TracebackType
@@ -18,27 +18,6 @@ from ..models import TedeeLock, TedeeLockState
 from ..webhook import WEBHOOK_HANDLERS
 
 _LOGGER = logging.getLogger(__name__)
-
-
-class _StateWaiter:
-    """Wait until webhooks reported that a lock went through the given states."""
-
-    def __init__(self, *steps: set[TedeeLockState]) -> None:
-        self._steps = list(steps)
-        self._done = Event()
-
-    def update(self, state: TedeeLockState) -> None:
-        """Handle a reported state."""
-        if self._steps and state in self._steps[0]:
-            self._steps.pop(0)
-        if not self._steps:
-            self._done.set()
-
-    async def wait(self, max_delay: float) -> None:
-        """Wait for the states, or for the longest time the lock should need."""
-        with suppress(TimeoutError):
-            async with timeout(max_delay):
-                await self._done.wait()
 
 
 _LOCKED = {TedeeLockState.LOCKED}
@@ -67,7 +46,7 @@ class TedeeClientBase:
         self._locks: dict[int, TedeeLock] = {}
         self._owns_session = session is None
         self._session = session or ClientSession()
-        self._state_waiters: dict[int, set[_StateWaiter]] = {}
+        self._state_queues: dict[int, set[Queue[TedeeLockState]]] = {}
 
     async def close(self) -> None:
         """Close the session, unless it was passed to the client."""
@@ -194,8 +173,8 @@ class TedeeClientBase:
             return
         handler(lock, data)
         if event == "lock-status-changed":
-            for waiter in self._state_waiters.get(lock_id, ()):
-                waiter.update(lock.state)
+            for states in self._state_queues.get(lock_id, ()):
+                states.put_nowait(lock.state)
 
     # -- Internal helpers ------------------------------------------------------
 
@@ -203,19 +182,23 @@ class TedeeClientBase:
     async def _wait_for_state(
         self, lock_id: int, max_delay: float, *steps: set[TedeeLockState]
     ) -> AsyncIterator[None]:
-        """Wait after a command until the lock is done.
+        """Wait after a command until webhooks reported a state of every step.
 
         Without webhooks, this always takes max_delay seconds. The webhook can
         arrive before the response of the command.
         """
-        waiter = _StateWaiter(*steps)
-        waiters = self._state_waiters.setdefault(lock_id, set())
-        waiters.add(waiter)
+        states: Queue[TedeeLockState] = Queue()
+        queues = self._state_queues.setdefault(lock_id, set())
+        queues.add(states)
         try:
             yield
-            await waiter.wait(max_delay)
+            with suppress(TimeoutError):
+                async with timeout(max_delay):
+                    for step in steps:
+                        while await states.get() not in step:
+                            pass
         finally:
-            waiters.discard(waiter)
+            queues.discard(states)
 
     def _filter_by_bridge(self, locks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Filter lock dicts to those belonging to the configured bridge."""

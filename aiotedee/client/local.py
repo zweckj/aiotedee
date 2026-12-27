@@ -115,9 +115,7 @@ class TedeeLocalClient(TedeeClientBase):
             success, _ = await self._local_api_call(
                 path, HTTPMethod.POST, is_lock_command=True
             )
-        except TedeeDataUpdateException as ex:
-            if not isinstance(ex.__cause__, TedeeNoResponseException):
-                raise
+        except TedeeNoResponseException:
             if not await self._was_executed(lock_id, action):
                 raise
             _LOGGER.debug("Bridge did not answer, but lock %s executed it", lock_id)
@@ -208,10 +206,12 @@ class TedeeLocalClient(TedeeClientBase):
         _LOGGER.debug("Deleting webhook %s", webhook_id)
         try:
             await self._local_api_call(f"/callback/{webhook_id}", HTTPMethod.DELETE)
+        except TedeeNotFoundException:
+            _LOGGER.debug("Webhook %s was already deleted", webhook_id)
         except TedeeDataUpdateException as ex:
-            if not isinstance(ex.__cause__, TedeeNotFoundException):
-                raise TedeeWebhookException("Unable to delete webhook") from ex
-        _LOGGER.debug("Webhook deleted successfully.")
+            raise TedeeWebhookException("Unable to delete webhook") from ex
+        else:
+            _LOGGER.debug("Webhook deleted successfully.")
 
     async def cleanup_webhooks_by_host(self, host: str) -> None:
         """Delete all webhooks to a host.
@@ -260,6 +260,10 @@ class TedeeLocalClient(TedeeClientBase):
         if not self._use_local_api:
             return False, None
 
+        no_retry: tuple[type[TedeeException], ...] = (TedeeNotFoundException,)
+        if is_lock_command:
+            no_retry += (TedeeNoResponseException,)
+
         for attempt in range(1, NUM_RETRIES + 1):
             try:
                 _LOGGER.debug("Local API call: %s %s", http_method, path)
@@ -279,12 +283,10 @@ class TedeeLocalClient(TedeeClientBase):
                         "Local API authentication failed."
                     ) from ex
                 _LOGGER.debug("Local API authentication failed.")
+            except no_retry:
+                raise
             except (TedeeClientException, TedeeRateLimitException) as ex:
-                if (
-                    attempt == NUM_RETRIES
-                    or isinstance(ex, TedeeNotFoundException)
-                    or (is_lock_command and isinstance(ex, TedeeNoResponseException))
-                ):
+                if attempt == NUM_RETRIES:
                     raise TedeeDataUpdateException(
                         f"Error while calling local API endpoint {path}."
                     ) from ex

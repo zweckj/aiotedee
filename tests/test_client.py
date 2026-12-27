@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from contextlib import nullcontext
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -16,7 +17,7 @@ from aiotedee import (
 )
 from aiotedee.client import TedeeCloudClient, TedeeLocalClient
 from aiotedee.const import API_URL_BRIDGE, API_URL_LOCK, API_URL_SYNC
-from aiotedee.exceptions import TedeeDataUpdateException
+from aiotedee.exceptions import TedeeDataUpdateException, TedeeNoResponseException
 
 from .conftest import BRIDGE_JSON, LOCAL_API_BASE, LOCAL_HOST, LOCK_CLOUD_JSON, LOCK_LOCAL_JSON
 
@@ -172,17 +173,60 @@ async def test_operations_wait_for_the_lock(mock_api, local_client, method, dela
     sleep.assert_any_await(delay)
 
 
-@pytest.mark.parametrize("method", ["lock", "unlock", "open", "pull"])
 @pytest.mark.parametrize("error", [TimeoutError(), ServerDisconnectedError()])
-async def test_unanswered_lock_command_is_not_repeated(local_client, method, error):
-    """The command may have been executed, repeating it could open the door again."""
+@pytest.mark.parametrize(
+    ("method", "state", "executed"),
+    [
+        ("lock", TedeeLockState.LOCKING, True),
+        ("lock", TedeeLockState.LOCKED, True),
+        ("lock", TedeeLockState.UNLOCKED, False),
+        ("unlock", TedeeLockState.UNLOCKING, True),
+        ("unlock", TedeeLockState.UNLOCKED, True),
+        ("unlock", TedeeLockState.LOCKED, False),
+        ("open", TedeeLockState.UNLOCKING, True),
+        ("open", TedeeLockState.PULLED, True),
+        ("open", TedeeLockState.LOCKED, False),
+        ("pull", TedeeLockState.PULLING, True),
+        # the pull may be done already, or never have started
+        ("open", TedeeLockState.UNLOCKED, False),
+        ("pull", TedeeLockState.UNLOCKED, False),
+    ],
+)
+async def test_unanswered_lock_command(
+    mock_api, local_client, method, state, executed, error
+):
+    """It isn't sent again, which could open the door twice, but the state is checked."""
+    local_client._locks[12345] = TedeeLock(name="L", id=12345, type=2)
+    mock_api.get(
+        f"{LOCAL_API_BASE}/lock", payload=[{**LOCK_LOCAL_JSON, "state": state.value}]
+    )
+    request = ClientSession.request
+    commands = []
+
+    def fail_command(session, http_method, *args, **kwargs):
+        if http_method != "POST":
+            return request(session, http_method, *args, **kwargs)
+        commands.append(args)
+        raise error
+
+    with (
+        patch.object(ClientSession, "request", fail_command),
+        nullcontext() if executed else pytest.raises(TedeeDataUpdateException),
+    ):
+        await getattr(local_client, method)(12345)
+
+    assert len(commands) == 1
+    assert local_client.locks_dict[12345].state is state
+
+
+async def test_unanswered_lock_command_without_state(local_client):
+    """The error of the command is raised if the bridge doesn't answer at all."""
     local_client._locks[1] = TedeeLock(name="L", id=1, type=2)
     with (
-        patch.object(ClientSession, "request", AsyncMock(side_effect=error)) as request,
-        pytest.raises(TedeeDataUpdateException),
+        patch.object(ClientSession, "request", AsyncMock(side_effect=TimeoutError)),
+        pytest.raises(TedeeNoResponseException),
     ):
-        await getattr(local_client, method)(1)
-    request.assert_awaited_once()
+        await local_client.lock(1)
 
 
 @pytest.mark.parametrize("status", [401, 406, 409, 429, 500])
@@ -257,6 +301,88 @@ async def test_local_get_bridge_not_configured_raises():
     with pytest.raises(TedeeClientException, match="Local API not configured"):
         await client.get_local_bridge()
     await session.close()
+
+
+@pytest.mark.parametrize(
+    ("host", "deleted"),
+    [
+        ("192.168.1.1", [1, 2, 3]),
+        ("192.168.1.1:8123", [1, 3]),
+        # Home Assistant passes its own URL
+        ("http://192.168.1.1:8123", [1]),
+        ("http://192.168.1.1", [2]),
+        ("192.168.1", []),
+        ("ha.local", [6]),
+        ("HA.local", [6]),
+        ("http://ha.local:80", [6]),
+        ("[fe80::1]", [8]),
+        ("http://[fe80::1]:8123", [8]),
+        ("http://ha.local:port", []),
+    ],
+)
+async def test_cleanup_webhooks_by_host(mock_api, local_client, host, deleted):
+    """Only webhooks to exactly that host are deleted."""
+    urls = [
+        "http://192.168.1.1:8123/api/webhook/1",
+        "http://192.168.1.1/api/webhook/2",
+        "https://192.168.1.1:8123/api/webhook/3",
+        "http://192.168.1.10:8123/api/webhook/4",
+        "http://192.168.1.100:8123/api/webhook/5",
+        "http://ha.local/api/webhook/6",
+        "http://ha.local.lan/api/webhook/7?host=192.168.1.1",
+        "http://[fe80::1]:8123/api/webhook/8",
+    ]
+    mock_api.get(
+        f"{LOCAL_API_BASE}/callback",
+        payload=[{"id": i, "url": url} for i, url in enumerate(urls, 1)],
+    )
+    mock_api.delete(re.compile(".*"), status=204, body=b"", repeat=True)
+
+    await local_client.cleanup_webhooks_by_host(host)
+
+    assert [
+        int(request.url.name)
+        for _, request in mock_api.ordered_requests
+        if request.method == "DELETE"
+    ] == deleted
+
+
+async def test_cleanup_webhooks_continues_after_error(mock_api, local_client):
+    """One webhook that can't be deleted doesn't keep the others."""
+    mock_api.get(
+        f"{LOCAL_API_BASE}/callback",
+        payload=[{"id": i, "url": f"http://ha.local/{i}"} for i in (1, 2)],
+    )
+    mock_api.delete(f"{LOCAL_API_BASE}/callback/1", status=500, repeat=True)
+    mock_api.delete(f"{LOCAL_API_BASE}/callback/2", status=204, body=b"")
+
+    with pytest.raises(TedeeWebhookException):
+        await local_client.cleanup_webhooks_by_host("ha.local")
+
+    assert mock_api.ordered_requests[-1][1].url.name == "2"
+
+
+async def test_delete_webhook(mock_api, local_client):
+    mock_api.delete(f"{LOCAL_API_BASE}/callback/1", status=204, body=b"")
+    await local_client.delete_webhook(1)
+
+
+async def test_delete_missing_webhook(mock_api, local_client):
+    """A webhook that is already gone is as good as deleted."""
+    mock_api.delete(f"{LOCAL_API_BASE}/callback/1", status=404)
+    await local_client.delete_webhook(1)
+
+
+async def test_delete_webhook_failure_raises(mock_api, local_client):
+    mock_api.delete(f"{LOCAL_API_BASE}/callback/1", status=500, repeat=True)
+    with pytest.raises(TedeeWebhookException, match="Unable to delete webhook"):
+        await local_client.delete_webhook(1)
+
+
+async def test_delete_all_webhooks_failure_raises(mock_api, local_client):
+    mock_api.put(f"{LOCAL_API_BASE}/callback", status=500, repeat=True)
+    with pytest.raises(TedeeWebhookException, match="Unable to delete webhooks"):
+        await local_client.delete_webhooks()
 
 
 @pytest.mark.parametrize(

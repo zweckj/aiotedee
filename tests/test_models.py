@@ -119,6 +119,15 @@ def test_missing_optional_fields_use_defaults():
 # -- TedeeLock.update_from_api_response ----------------------------------------
 
 
+@pytest.mark.parametrize("settings", [None, {}, {"pullSpringDuration": None}])
+def test_empty_settings_use_defaults(settings):
+    lock = TedeeLock.from_api_response(
+        {"id": 1, "name": "L", "deviceSettings": settings}
+    )
+    assert lock.is_enabled_pullspring is False
+    assert lock.duration_pullspring == 5
+
+
 def test_update_changes_state_fields(sample_lock):
     """Sync response updates state but not settings by default."""
     sample_lock.update_from_api_response(

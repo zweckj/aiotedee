@@ -4,7 +4,7 @@ import asyncio
 from http import HTTPStatus
 from typing import Any, Mapping
 
-from aiohttp import ClientError, ClientSession, ServerConnectionError
+from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout
 
 from .const import API_URL_DEVICE, TIMEOUT
 from .exceptions import (
@@ -12,6 +12,10 @@ from .exceptions import (
     TedeeClientException,
     TedeeRateLimitException,
 )
+
+
+# The bridge only handles one request at a time
+REQUEST_DELAY = 0.1
 
 
 async def is_personal_key_valid(
@@ -28,12 +32,12 @@ async def is_personal_key_valid(
                 "Content-Type": "application/json",
                 "Authorization": "PersonalKey " + personal_key,
             },
-            timeout=timeout,
+            timeout=ClientTimeout(total=timeout),
         )
-    except (ClientError, ServerConnectionError, TimeoutError):
+    except (ClientError, TimeoutError):
         return False
 
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(REQUEST_DELAY)
 
     if response.status in (
         HTTPStatus.OK,
@@ -60,16 +64,13 @@ async def http_request(
             url,
             headers=headers,
             json=json_data,
-            timeout=timeout,
+            timeout=ClientTimeout(total=timeout),
         )
-    except (
-        ServerConnectionError,
-        ClientError,
-        TimeoutError,
-    ) as exc:
-        raise TedeeClientException(f"Error during http call: {exc}") from exc
+        await response.read()
+    except (ClientError, TimeoutError) as exc:
+        raise TedeeClientException(f"Error during http call: {exc!r}") from exc
 
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(REQUEST_DELAY)
 
     status_code = response.status
 
@@ -79,7 +80,7 @@ async def http_request(
         HTTPStatus.ACCEPTED,
         HTTPStatus.NO_CONTENT,
     ):
-        return await response.json()
+        return await _read_json(response)
     if status_code == HTTPStatus.UNAUTHORIZED:
         raise TedeeAuthException("Authentication failed.")
     if status_code == HTTPStatus.TOO_MANY_REQUESTS:
@@ -92,3 +93,13 @@ async def http_request(
         raise TedeeClientException("Conflict.")
 
     raise TedeeClientException(f"Error during HTTP request. Status code {status_code}")
+
+
+async def _read_json(response: ClientResponse) -> Any:
+    """Return the JSON of a response, or None if it has no body."""
+    if not (await response.read()).strip():
+        return None
+    try:
+        return await response.json()
+    except (ClientError, ValueError) as exc:
+        raise TedeeClientException(f"Invalid response: {exc}") from exc

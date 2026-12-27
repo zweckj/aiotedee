@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock, call, patch
+
 import pytest
-from aiohttp import ClientError, ClientSession
+from aiohttp import ClientError, ClientPayloadError, ClientResponse, ClientSession
 
 from aiotedee.const import API_URL_DEVICE
 from aiotedee.exceptions import (
@@ -63,6 +65,41 @@ async def test_http_request_connection_errors(mock_api, session, exc):
     mock_api.get("http://test/api", exception=exc)
     with pytest.raises(TedeeClientException):
         await http_request("http://test/api", "GET", {}, session, timeout=5)
+
+
+async def test_http_request_without_body(mock_api, session):
+    """The bridge answers every lock command with a 204 without a body."""
+    mock_api.post("http://test/api", status=204, body=b"", content_type="text/plain")
+
+    assert await http_request("http://test/api", "POST", {}, session) is None
+
+    ((_, request),) = mock_api.ordered_requests
+    assert request.method == "POST"
+
+
+@pytest.mark.parametrize("content_type", ["application/json", "text/html"])
+async def test_http_request_invalid_json(mock_api, session, content_type):
+    mock_api.get("http://test/api", body="<html></html>", content_type=content_type)
+    with pytest.raises(TedeeClientException, match="Invalid response"):
+        await http_request("http://test/api", "GET", {}, session)
+
+
+async def test_http_request_error_while_reading(mock_api, session):
+    mock_api.get("http://test/api", payload={})
+    with (
+        patch.object(ClientResponse, "read", side_effect=ClientPayloadError),
+        pytest.raises(TedeeClientException),
+    ):
+        await http_request("http://test/api", "GET", {}, session)
+
+
+async def test_requests_are_spaced_out(mock_api, session):
+    """The bridge can only handle one request at a time, so this pause is needed."""
+    mock_api.get("http://test/api", payload={})
+    with patch("aiotedee.helpers.asyncio.sleep", AsyncMock()) as sleep:
+        await http_request("http://test/api", "GET", {}, session)
+
+    assert sleep.await_args_list[0] == call(0.1)
 
 
 # -- is_personal_key_valid -----------------------------------------------------

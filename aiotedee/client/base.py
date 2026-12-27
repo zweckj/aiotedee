@@ -101,7 +101,7 @@ class TedeeClientBase:
 
     async def open(self, lock_id: int) -> None:
         """Unlock and pull the door latch."""
-        delay = self._locks[lock_id].duration_pullspring + 1
+        delay = self._get_lock(lock_id).duration_pullspring + 1
         _LOGGER.debug("Open lock %s...", lock_id)
         await self._execute_lock_operation(lock_id, "unlock?mode=4")
         _LOGGER.debug("Open command successful, id: %s", lock_id)
@@ -109,7 +109,7 @@ class TedeeClientBase:
 
     async def pull(self, lock_id: int) -> None:
         """Pull the door latch only."""
-        delay = self._locks[lock_id].duration_pullspring + 1
+        delay = self._get_lock(lock_id).duration_pullspring + 1
         _LOGGER.debug("Pull lock %s...", lock_id)
         await self._execute_lock_operation(lock_id, "pull")
         _LOGGER.debug("Pull command successful, id: %s", lock_id)
@@ -117,11 +117,11 @@ class TedeeClientBase:
 
     def is_unlocked(self, lock_id: int) -> bool:
         """Return whether a lock is unlocked."""
-        return self._locks[lock_id].state == TedeeLockState.UNLOCKED
+        return self._get_lock(lock_id).state == TedeeLockState.UNLOCKED
 
     def is_locked(self, lock_id: int) -> bool:
         """Return whether a lock is locked."""
-        return self._locks[lock_id].state == TedeeLockState.LOCKED
+        return self._get_lock(lock_id).state == TedeeLockState.LOCKED
 
     # -- Webhooks (parsing only; management methods live in TedeeLocalClient) --
 
@@ -148,6 +148,13 @@ class TedeeClientBase:
         self._locks[lock_id] = lock
 
     # -- Internal helpers ------------------------------------------------------
+
+    def _get_lock(self, lock_id: int) -> TedeeLock:
+        """Return a lock that was already retrieved."""
+        try:
+            return self._locks[lock_id]
+        except KeyError as ex:
+            raise TedeeClientException(f"Unknown lock {lock_id}") from ex
 
     def _filter_by_bridge(self, locks: list[dict]) -> list[dict]:
         """Filter lock dicts to those belonging to the configured bridge."""

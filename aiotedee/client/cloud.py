@@ -21,6 +21,8 @@ class TedeeCloudClient(TedeeClientBase):
     via the cloud).
     """
 
+    _sync_includes_settings = False
+
     def __init__(self, *, personal_token: str, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._personal_token = personal_token
@@ -42,7 +44,7 @@ class TedeeCloudClient(TedeeClientBase):
         locks: list[dict[str, Any]] = r["result"] if isinstance(r, dict) else r
         return locks
 
-    async def _fetch_sync(self) -> tuple[list[dict[str, Any]], bool]:
+    async def _fetch_sync(self) -> list[dict[str, Any]]:
         r = await http_request(
             API_URL_SYNC,
             HTTPMethod.GET,
@@ -50,8 +52,8 @@ class TedeeCloudClient(TedeeClientBase):
             self._session,
             self._timeout,
         )
-        result = r["result"] if isinstance(r, dict) else r
-        return result, False  # is_local = False
+        locks: list[dict[str, Any]] = r["result"] if isinstance(r, dict) else r
+        return locks
 
     async def _execute_lock_operation(
         self,

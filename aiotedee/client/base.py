@@ -5,28 +5,68 @@ from __future__ import annotations
 import logging
 from abc import abstractmethod
 from asyncio import Queue, timeout
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import suppress
+from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Self, ValuesView
 
 from aiohttp import ClientSession
 
 from ..const import LOCK_DELAY, TIMEOUT, UNLOCK_DELAY
-from ..exceptions import TedeeClientException, TedeeWebhookException
+from ..exceptions import (
+    TedeeClientException,
+    TedeeException,
+    TedeeNoResponseException,
+    TedeeWebhookException,
+)
 from ..models import TedeeLock, TedeeLockState
 from ..webhook import WEBHOOK_HANDLERS
 
 _LOGGER = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class _Command:
+    """A command for a lock, and how the lock shows what it does with it."""
+
+    action: str
+    # A state that the lock only has after it got the command
+    executed: set[TedeeLockState]
+    # The last of these states means that it is done
+    steps: tuple[TedeeLockState, ...]
+
+
+_LOCK = _Command(
+    "lock",
+    {TedeeLockState.LOCKING, TedeeLockState.LOCKED},
+    (TedeeLockState.LOCKED,),
+)
+_UNLOCK = _Command(
+    "unlock?mode=3",
+    {TedeeLockState.UNLOCKING, TedeeLockState.UNLOCKED},
+    (TedeeLockState.UNLOCKED,),
+)
+# Being unlocked doesn't tell if the latch was pulled
+_OPEN = _Command(
+    "unlock?mode=4",
+    {TedeeLockState.UNLOCKING, TedeeLockState.PULLING, TedeeLockState.PULLED},
+    (TedeeLockState.PULLED, TedeeLockState.UNLOCKED),
+)
+_PULL = _Command(
+    "pull",
+    {TedeeLockState.PULLING, TedeeLockState.PULLED},
+    (TedeeLockState.PULLED, TedeeLockState.UNLOCKED),
+)
+
+
 class TedeeClientBase:
     """Base class with shared state management and business logic.
 
-    Subclasses must implement the three transport methods:
-    :meth:`_fetch_locks`, :meth:`_fetch_sync`, and
+    Subclasses must implement the transport methods :meth:`_fetch_locks` and
     :meth:`_execute_lock_operation`.
     """
+
+    _sync_includes_settings = True
 
     def __init__(
         self,
@@ -34,7 +74,6 @@ class TedeeClientBase:
         timeout: int = TIMEOUT,
         bridge_id: int | None = None,
         session: ClientSession | None = None,
-        **_kwargs: Any,
     ) -> None:
         self._timeout = timeout
         self._bridge_id = bridge_id
@@ -91,7 +130,7 @@ class TedeeClientBase:
     async def sync(self) -> None:
         """Synchronize lock states with the API."""
         _LOGGER.debug("Syncing locks")
-        result, is_local = await self._fetch_sync()
+        result = await self._fetch_sync()
         if result is None:
             raise TedeeClientException("No data returned from sync")
 
@@ -100,7 +139,9 @@ class TedeeClientBase:
             lock = self._locks.get(lock_id)
             if lock is None:
                 continue
-            lock.update_from_api_response(lock_json, include_settings=is_local)
+            lock.update_from_api_response(
+                lock_json, include_settings=self._sync_includes_settings
+            )
 
         _LOGGER.debug("Locks synced successfully")
 
@@ -108,37 +149,64 @@ class TedeeClientBase:
 
     async def unlock(self, lock_id: int) -> None:
         """Unlock a lock."""
-        _LOGGER.debug("Unlock lock %s...", lock_id)
-        async with self._wait_for_state(lock_id, UNLOCK_DELAY, TedeeLockState.UNLOCKED):
-            await self._execute_lock_operation(lock_id, "unlock?mode=3")
-            _LOGGER.debug("Unlock command successful, id: %s", lock_id)
+        await self._operate(lock_id, _UNLOCK, UNLOCK_DELAY)
 
     async def lock(self, lock_id: int) -> None:
         """Lock a lock."""
-        _LOGGER.debug("Lock lock %s...", lock_id)
-        async with self._wait_for_state(lock_id, LOCK_DELAY, TedeeLockState.LOCKED):
-            await self._execute_lock_operation(lock_id, "lock")
-            _LOGGER.debug("Lock command successful, id: %s", lock_id)
+        await self._operate(lock_id, _LOCK, LOCK_DELAY)
 
     async def open(self, lock_id: int) -> None:
         """Unlock and pull the door latch."""
-        delay = self._locks[lock_id].duration_pullspring + 1
-        _LOGGER.debug("Open lock %s...", lock_id)
-        async with self._wait_for_state(
-            lock_id, delay, TedeeLockState.PULLED, TedeeLockState.UNLOCKED
-        ):
-            await self._execute_lock_operation(lock_id, "unlock?mode=4")
-            _LOGGER.debug("Open command successful, id: %s", lock_id)
+        await self._operate(
+            lock_id, _OPEN, self._locks[lock_id].duration_pullspring + 1
+        )
 
     async def pull(self, lock_id: int) -> None:
         """Pull the door latch only."""
-        delay = self._locks[lock_id].duration_pullspring + 1
-        _LOGGER.debug("Pull lock %s...", lock_id)
-        async with self._wait_for_state(
-            lock_id, delay, TedeeLockState.PULLED, TedeeLockState.UNLOCKED
-        ):
-            await self._execute_lock_operation(lock_id, "pull")
-            _LOGGER.debug("Pull command successful, id: %s", lock_id)
+        await self._operate(
+            lock_id, _PULL, self._locks[lock_id].duration_pullspring + 1
+        )
+
+    async def _operate(self, lock_id: int, command: _Command, max_delay: float) -> None:
+        """Send a command, and wait until webhooks reported that the lock is done.
+
+        Without webhooks, this always waits for max_delay seconds. A webhook can
+        arrive before the response of the command, or instead of it.
+        """
+        _LOGGER.debug("Sending %s to lock %s", command.action, lock_id)
+        states: Queue[TedeeLockState] = Queue()
+        queues = self._state_queues.setdefault(lock_id, set())
+        queues.add(states)
+        try:
+            try:
+                await self._execute_lock_operation(lock_id, command.action)
+            except TedeeNoResponseException:
+                if not await self._was_executed(lock_id, command, states):
+                    raise
+            _LOGGER.debug("Lock %s executes %s", lock_id, command.action)
+            with suppress(TimeoutError):
+                async with timeout(max_delay):
+                    for step in command.steps:
+                        while await states.get() != step:
+                            pass
+        finally:
+            queues.discard(states)
+
+    async def _was_executed(
+        self, lock_id: int, command: _Command, states: Queue[TedeeLockState]
+    ) -> bool:
+        """Return if webhooks or the current state show that a command was executed."""
+        reported = [states.get_nowait() for _ in range(states.qsize())]
+        for state in reported:
+            states.put_nowait(state)
+        if command.executed.intersection(reported):
+            return True
+        try:
+            await self.sync()
+        except TedeeException:
+            return False
+        lock = self._locks.get(lock_id)
+        return lock is not None and lock.state in command.executed
 
     def is_unlocked(self, lock_id: int) -> bool:
         """Return whether a lock is unlocked."""
@@ -176,28 +244,6 @@ class TedeeClientBase:
 
     # -- Internal helpers ------------------------------------------------------
 
-    @asynccontextmanager
-    async def _wait_for_state(
-        self, lock_id: int, max_delay: float, *expected: TedeeLockState
-    ) -> AsyncIterator[None]:
-        """Wait after a command until webhooks reported the expected states.
-
-        Without webhooks, this always takes max_delay seconds. The webhook can
-        arrive before the response of the command.
-        """
-        states: Queue[TedeeLockState] = Queue()
-        queues = self._state_queues.setdefault(lock_id, set())
-        queues.add(states)
-        try:
-            yield
-            with suppress(TimeoutError):
-                async with timeout(max_delay):
-                    for state in expected:
-                        while await states.get() != state:
-                            pass
-        finally:
-            queues.discard(states)
-
     def _filter_by_bridge(self, locks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Filter lock dicts to those belonging to the configured bridge."""
         if not self._bridge_id:
@@ -215,9 +261,9 @@ class TedeeClientBase:
     async def _fetch_locks(self) -> list[dict[str, Any]]:
         """Fetch raw lock data from the API."""
 
-    @abstractmethod
-    async def _fetch_sync(self) -> tuple[list[dict[str, Any]], bool]:
-        """Fetch sync data. Returns ``(data, is_local)``."""
+    async def _fetch_sync(self) -> list[dict[str, Any]]:
+        """Fetch the data to update the locks with."""
+        return await self._fetch_locks()
 
     @abstractmethod
     async def _execute_lock_operation(

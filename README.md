@@ -1,5 +1,8 @@
 # Python asyncio Tedee Client Package
 
+[![Tests](https://github.com/zweckj/aiotedee/actions/workflows/tests.yaml/badge.svg)](https://github.com/zweckj/aiotedee/actions/workflows/tests.yaml)
+[![codecov](https://codecov.io/gh/zweckj/aiotedee/graph/badge.svg)](https://codecov.io/gh/zweckj/aiotedee)
+
 This is a Tedee Lock Client package. It is an async implementation of [joerg65's original package](https://github.com/joerg65/pytedee.git).
 
 ## Install:

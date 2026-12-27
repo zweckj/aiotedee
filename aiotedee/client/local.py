@@ -14,6 +14,7 @@ from ..exceptions import (
     TedeeAuthException,
     TedeeClientException,
     TedeeDataUpdateException,
+    TedeeException,
     TedeeLocalAuthException,
     TedeeNoResponseException,
     TedeeNotFoundException,
@@ -21,10 +22,24 @@ from ..exceptions import (
     TedeeWebhookException,
 )
 from ..helpers import http_request
-from ..models import TedeeBridge
+from ..models import TedeeBridge, TedeeLockState
 from .base import TedeeClientBase
 
 _LOGGER = logging.getLogger(__name__)
+
+
+# The states that a lock only has after it got a command. An unlocked lock doesn't
+# tell if its latch was pulled.
+_EXECUTED_STATES = {
+    "lock": {TedeeLockState.LOCKING, TedeeLockState.LOCKED},
+    "unlock?mode=3": {TedeeLockState.UNLOCKING, TedeeLockState.UNLOCKED},
+    "unlock?mode=4": {
+        TedeeLockState.UNLOCKING,
+        TedeeLockState.PULLING,
+        TedeeLockState.PULLED,
+    },
+    "pull": {TedeeLockState.PULLING, TedeeLockState.PULLED},
+}
 
 
 class TedeeLocalClient(TedeeClientBase):
@@ -72,13 +87,30 @@ class TedeeLocalClient(TedeeClientBase):
         action: str,
     ) -> None:
         path = f"/lock/{lock_id}/{action}"
-        success, _ = await self._local_api_call(
-            path, HTTPMethod.POST, is_lock_command=True
-        )
+        try:
+            success, _ = await self._local_api_call(
+                path, HTTPMethod.POST, is_lock_command=True
+            )
+        except TedeeDataUpdateException as ex:
+            if not isinstance(ex.__cause__, TedeeNoResponseException):
+                raise
+            if not await self._was_executed(lock_id, action):
+                raise
+            _LOGGER.debug("Bridge did not answer, but lock %s executed it", lock_id)
+            return
         if not success:
             raise TedeeClientException(
                 f"Local lock operation failed for lock {lock_id}"
             )
+
+    async def _was_executed(self, lock_id: int, action: str) -> bool:
+        """Return if the state of the lock shows that it executed a command."""
+        try:
+            await self.sync()
+        except TedeeException:
+            return False
+        lock = self._locks.get(lock_id)
+        return lock is not None and lock.state in _EXECUTED_STATES[action]
 
     # -- Local-only: bridge ----------------------------------------------------
 
@@ -184,7 +216,7 @@ class TedeeLocalClient(TedeeClientBase):
 
         The bridge refuses requests while it or the lock is busy. A lock command
         without an answer is not sent again, as it may have been executed: the
-        door could open a second time.
+        door could open a second time. The caller has to check the state instead.
 
         Returns:
             A tuple of (success, response_data).

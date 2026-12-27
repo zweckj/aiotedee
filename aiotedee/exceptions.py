@@ -1,7 +1,9 @@
 """Exceptions for aiotedee."""
 
+
 class TedeeException(Exception):
     """Base exception for aiotedee."""
+
 
 class TedeeClientException(TedeeException):
     """General Tedee client exception."""

@@ -20,7 +20,13 @@ from aiotedee.client import TedeeCloudClient, TedeeLocalClient
 from aiotedee.const import API_URL_BRIDGE, API_URL_LOCK, API_URL_SYNC
 from aiotedee.exceptions import TedeeDataUpdateException
 
-from .conftest import BRIDGE_JSON, LOCAL_API_BASE, LOCAL_HOST, LOCK_CLOUD_JSON, LOCK_LOCAL_JSON
+from .conftest import (
+    BRIDGE_JSON,
+    LOCAL_API_BASE,
+    LOCAL_HOST,
+    LOCK_CLOUD_JSON,
+    LOCK_LOCAL_JSON,
+)
 
 
 # The pauses of the client are patched out
@@ -67,10 +73,12 @@ def test_webhook_dispatches_lock_status_changed(local_client):
     local_client._locks[1] = TedeeLock(
         name="L", id=1, type=2, state=TedeeLockState.LOCKED
     )
-    local_client.parse_webhook_message({
-        "event": "lock-status-changed",
-        "data": {"deviceId": 1, "state": 2, "jammed": 0, "doorState": 3},
-    })
+    local_client.parse_webhook_message(
+        {
+            "event": "lock-status-changed",
+            "data": {"deviceId": 1, "state": 2, "jammed": 0, "doorState": 3},
+        }
+    )
     assert local_client._locks[1].state == TedeeLockState.UNLOCKED
 
 
@@ -181,9 +189,7 @@ async def test_local_sync_skips_unknown_lock_ids(mock_api, local_client):
     ids=["lock", "unlock", "open", "pull"],
 )
 async def test_local_lock_operations(mock_api, local_client, method, expected_path):
-    local_client._locks[1] = TedeeLock(
-        name="L", id=1, type=2, duration_pullspring=4
-    )
+    local_client._locks[1] = TedeeLock(name="L", id=1, type=2, duration_pullspring=4)
     mock_api.post(f"{LOCAL_API_BASE}{expected_path}", payload=None)
     await getattr(local_client, method)(1)
 
@@ -203,10 +209,12 @@ async def test_operations_wait_for_the_lock(
 
 def report_state(client, state, lock_id=1):
     """Send the webhook of a new lock state."""
-    client.parse_webhook_message({
-        "event": "lock-status-changed",
-        "data": {"deviceId": lock_id, "state": state.value},
-    })
+    client.parse_webhook_message(
+        {
+            "event": "lock-status-changed",
+            "data": {"deviceId": lock_id, "state": state.value},
+        }
+    )
 
 
 @pytest.mark.parametrize(
@@ -381,9 +389,7 @@ async def test_local_get_bridge(mock_api, local_client):
 
 async def test_local_get_bridge_not_configured_raises():
     session = ClientSession()
-    client = TedeeLocalClient(
-        local_token="", local_ip="", session=session
-    )
+    client = TedeeLocalClient(local_token="", local_ip="", session=session)
     with pytest.raises(TedeeClientException, match="Local API not configured"):
         await client.get_local_bridge()
     await session.close()
@@ -488,9 +494,7 @@ def test_local_api_header_token_mode(local_client, plain_mode, token_value):
 
 async def test_local_api_header_no_token_returns_empty():
     session = ClientSession()
-    client = TedeeLocalClient(
-        local_token="", local_ip=LOCAL_HOST, session=session
-    )
+    client = TedeeLocalClient(local_token="", local_ip=LOCAL_HOST, session=session)
     assert client._local_api_header == {}
     await session.close()
 
@@ -508,9 +512,7 @@ async def test_cloud_get_locks(mock_api, cloud_client):
 
 async def test_cloud_get_locks_bridge_filter(mock_api):
     session = ClientSession()
-    client = TedeeCloudClient(
-        personal_token="cloud-key", bridge_id=99, session=session
-    )
+    client = TedeeCloudClient(personal_token="cloud-key", bridge_id=99, session=session)
     other_lock = {**LOCK_CLOUD_JSON, "id": 99999, "connectedToId": 50}
     mock_api.get(API_URL_LOCK, payload={"result": [LOCK_CLOUD_JSON, other_lock]})
     await client.get_locks()

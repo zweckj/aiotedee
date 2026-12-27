@@ -49,9 +49,7 @@ def test_lock_status_unknown_values_fallback(sample_lock):
 
 
 def test_battery_level_changed(sample_lock):
-    WEBHOOK_HANDLERS["device-battery-level-changed"](
-        sample_lock, {"batteryLevel": 42}
-    )
+    WEBHOOK_HANDLERS["device-battery-level-changed"](sample_lock, {"batteryLevel": 42})
     assert sample_lock.battery_level == 42
 
 

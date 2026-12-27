@@ -140,7 +140,10 @@ class TedeeLock(DataClassDictMixin):
     @property
     def type_name(self) -> str:
         """Return the human-readable type of the lock."""
-        _names = {TedeeDeviceType.LOCK_PRO: "Tedee PRO", TedeeDeviceType.LOCK_GO: "Tedee GO"}
+        _names = {
+            TedeeDeviceType.LOCK_PRO: "Tedee PRO",
+            TedeeDeviceType.LOCK_GO: "Tedee GO",
+        }
         return _names.get(self.type, "Unknown Model")
 
     @property

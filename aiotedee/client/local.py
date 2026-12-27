@@ -13,7 +13,12 @@ from typing import Any
 
 from yarl import URL
 
-from ..const import API_LOCAL_PORT, API_LOCAL_VERSION, LOCAL_REQUEST_DISTANCE, NUM_RETRIES
+from ..const import (
+    API_LOCAL_PORT,
+    API_LOCAL_VERSION,
+    LOCAL_REQUEST_DISTANCE,
+    NUM_RETRIES,
+)
 from ..exceptions import (
     TedeeAuthException,
     TedeeClientException,

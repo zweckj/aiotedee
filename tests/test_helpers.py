@@ -48,7 +48,14 @@ async def test_http_request_success(mock_api, session, status, json_data):
         (409, TedeeClientException, "Conflict"),
         (500, TedeeClientException, "500"),
     ],
-    ids=["401-auth", "429-rate-limit", "404-not-found", "406-not-acceptable", "409-conflict", "500-server-error"],
+    ids=[
+        "401-auth",
+        "429-rate-limit",
+        "404-not-found",
+        "406-not-acceptable",
+        "409-conflict",
+        "500-server-error",
+    ],
 )
 async def test_http_request_error_status(mock_api, session, status, exc_type, match):
     mock_api.get("http://test/api", status=status)

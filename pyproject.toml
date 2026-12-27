@@ -1,6 +1,6 @@
 [project]
 name = "aiotedee"
-version = "0.3.2"
+version = "0.3.3"
 license = "MIT"
 description = "A package to interact with Tedee locks using asyncio"
 readme = "README.md"

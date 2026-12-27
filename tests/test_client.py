@@ -277,6 +277,40 @@ async def test_webhook_before_response(mock_api, local_client, operation_timeout
         await local_client.lock(1)
 
 
+@pytest.mark.parametrize(
+    ("method", "synced", "reported"),
+    [
+        ("lock", "LOCKED", []),
+        ("lock", "LOCKING", ["LOCKED"]),
+        ("unlock", "UNLOCKED", []),
+        ("open", "PULLED", ["UNLOCKED"]),
+        ("open", "UNPULLING", ["UNLOCKED"]),
+        ("pull", "PULLING", ["UNPULLING", "UNLOCKED"]),
+    ],
+)
+async def test_unanswered_command_finishes_from_synced_state(
+    mock_api, local_client, operation_timeout, method, synced, reported
+):
+    """The synced state counts as progress, so only the rest is waited for."""
+    operation_timeout.side_effect = asyncio.timeout
+    local_client._locks[1] = TedeeLock(name="L", id=1, type=2)
+    lock = {**LOCK_LOCAL_JSON, "id": 1, "state": TedeeLockState[synced].value}
+    mock_api.get(f"{LOCAL_API_BASE}/lock", payload=[lock])
+    mock_api.post(
+        re.compile(rf"{LOCAL_API_BASE}/lock/1/.*"), exception=True, repeat=True
+    )
+    operation = asyncio.create_task(getattr(local_client, method)(1))
+    while not operation_timeout.called:
+        await real_sleep(0.001)
+    for state in reported:
+        await real_sleep(0)
+        assert not operation.done()
+        report_state(local_client, TedeeLockState[state])
+
+    async with asyncio.timeout(1):
+        await operation
+
+
 async def test_bridge_gets_one_request_at_a_time(mock_api, local_client, sleep):
     """The bridge can't handle more, and accepts every token only once."""
     running = 0
@@ -384,6 +418,95 @@ async def test_unanswered_command_without_state_of_lock(
     )
     with pytest.raises(TedeeNoResponseException):
         await getattr(local_client, method)(1)
+
+
+PULL_STATES = {
+    TedeeLockState.PULLING,
+    TedeeLockState.PULLED,
+    TedeeLockState.UNPULLING,
+}
+CONFIRMING_STATES = {
+    "lock": {TedeeLockState.LOCKING, TedeeLockState.LOCKED},
+    "unlock": {TedeeLockState.UNLOCKING, TedeeLockState.UNLOCKED, *PULL_STATES},
+    "open": {TedeeLockState.UNLOCKING, *PULL_STATES},
+    "pull": PULL_STATES,
+}
+
+
+@pytest.mark.parametrize("source", ["sync", "webhook", "webhook_during_sync"])
+@pytest.mark.parametrize("state", TedeeLockState)
+@pytest.mark.parametrize("method", CONFIRMING_STATES)
+async def test_states_confirming_unanswered_command(
+    mock_api, local_client, method, state, source
+):
+    """Every state has the same meaning, no matter how the bridge reports it."""
+    confirming = CONFIRMING_STATES[method]
+    local_client._locks[1] = TedeeLock(
+        name="L", id=1, type=2, state=next(iter(confirming)), is_connected=True
+    )
+
+    request = ClientSession.request
+
+    def lose_answer(session, http_method, *args, **kwargs):
+        if http_method != "POST":
+            return request(session, http_method, *args, **kwargs)
+        if source == "webhook":
+            report_state(local_client, state)
+        raise ServerDisconnectedError
+
+    def answer_sync(*_, **__):
+        if source == "webhook_during_sync":
+            report_state(local_client, state)
+        lock = {**LOCK_LOCAL_JSON, "id": 1, "state": state.value}
+        return CallbackResult(payload=[lock] if source == "sync" else [])
+
+    mock_api.get(f"{LOCAL_API_BASE}/lock", callback=answer_sync, repeat=True)
+    with (
+        patch.object(ClientSession, "request", lose_answer),
+        nullcontext()
+        if state in confirming
+        else pytest.raises(TedeeNoResponseException),
+    ):
+        await getattr(local_client, method)(1)
+
+
+@pytest.mark.parametrize("method", ["lock", "unlock"])
+async def test_disconnected_lock_does_not_confirm_command(
+    mock_api, local_client, method
+):
+    """The bridge reports the last known state of a lock that it can't reach."""
+    state = {"lock": TedeeLockState.LOCKED, "unlock": TedeeLockState.UNLOCKED}[method]
+    local_client._locks[1] = TedeeLock(name="L", id=1, type=2, state=state)
+    lock = {**LOCK_LOCAL_JSON, "id": 1, "state": state.value, "isConnected": False}
+    mock_api.get(f"{LOCAL_API_BASE}/lock", payload=[lock])
+    mock_api.post(
+        re.compile(rf"{LOCAL_API_BASE}/lock/1/.*"), exception=True, repeat=True
+    )
+    with pytest.raises(TedeeNoResponseException):
+        await getattr(local_client, method)(1)
+
+
+@pytest.mark.parametrize(
+    "sync",
+    [
+        {"payload": []},
+        {"payload": [{**LOCK_LOCAL_JSON, "id": 1, "state": 2}]},
+        {"status": 500},
+    ],
+    ids=["lock_missing", "already_done", "failed"],
+)
+async def test_unanswered_command_reported_during_sync(mock_api, local_client, sync):
+    """A webhook that arrives while the locks are synced confirms the command."""
+    local_client._locks[1] = TedeeLock(name="L", id=1, type=2)
+
+    def report_pull(*_, **__):
+        for state in ("PULLING", "PULLED", "UNLOCKED"):
+            report_state(local_client, TedeeLockState[state])
+        return CallbackResult(**sync)
+
+    mock_api.post(f"{LOCAL_API_BASE}/lock/1/pull", exception=True, repeat=True)
+    mock_api.get(f"{LOCAL_API_BASE}/lock", callback=report_pull, repeat=True)
+    await local_client.pull(1)
 
 
 async def test_unanswered_lock_command_without_state(local_client):

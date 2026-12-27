@@ -32,30 +32,39 @@ class _Command:
     action: str
     # A state that the lock only has after it got the command
     executed: set[TedeeLockState]
-    # The last of these states means that it is done
-    steps: tuple[TedeeLockState, ...]
+    # It is done once the lock had a state of each of these, in this order
+    steps: tuple[set[TedeeLockState], ...]
 
 
 _LOCK = _Command(
     "lock",
     {TedeeLockState.LOCKING, TedeeLockState.LOCKED},
-    (TedeeLockState.LOCKED,),
+    ({TedeeLockState.LOCKED},),
+)
+_PULL_STATES = {
+    TedeeLockState.PULLING,
+    TedeeLockState.PULLED,
+    TedeeLockState.UNPULLING,
+}
+_PULL_STEPS = (
+    {TedeeLockState.PULLED, TedeeLockState.UNPULLING},
+    {TedeeLockState.UNLOCKED},
 )
 _UNLOCK = _Command(
     "unlock?mode=3",
-    {TedeeLockState.UNLOCKING, TedeeLockState.UNLOCKED},
-    (TedeeLockState.UNLOCKED,),
+    {TedeeLockState.UNLOCKING, TedeeLockState.UNLOCKED, *_PULL_STATES},
+    ({TedeeLockState.UNLOCKED},),
 )
 # Being unlocked doesn't tell if the latch was pulled
 _OPEN = _Command(
     "unlock?mode=4",
-    {TedeeLockState.UNLOCKING, TedeeLockState.PULLING, TedeeLockState.PULLED},
-    (TedeeLockState.PULLED, TedeeLockState.UNLOCKED),
+    {TedeeLockState.UNLOCKING, *_PULL_STATES},
+    _PULL_STEPS,
 )
 _PULL = _Command(
     "pull",
-    {TedeeLockState.PULLING, TedeeLockState.PULLED},
-    (TedeeLockState.PULLED, TedeeLockState.UNLOCKED),
+    _PULL_STATES,
+    _PULL_STEPS,
 )
 
 
@@ -194,7 +203,7 @@ class TedeeClientBase:
             with suppress(TimeoutError):
                 async with timeout(max_delay):
                     for step in command.steps:
-                        while await states.get() != step:
+                        while await states.get() not in step:
                             pass
         finally:
             queues.discard(states)
@@ -203,17 +212,26 @@ class TedeeClientBase:
         self, lock_id: int, command: _Command, states: Queue[TedeeLockState]
     ) -> bool:
         """Return if webhooks or the current state show that a command was executed."""
-        reported = [states.get_nowait() for _ in range(states.qsize())]
-        for state in reported:
-            states.put_nowait(state)
-        if command.executed.intersection(reported):
+
+        def was_reported() -> bool:
+            reported = [states.get_nowait() for _ in range(states.qsize())]
+            for state in reported:
+                states.put_nowait(state)
+            return not command.executed.isdisjoint(reported)
+
+        if was_reported():
             return True
-        try:
+        updated: set[int] = set()
+        with suppress(TedeeException):
             updated = await self._sync_locks()
-        except TedeeException:
-            return False
-        # Without an update, the state can be one that the caller expects already
-        return lock_id in updated and self._locks[lock_id].state in command.executed
+        # Otherwise the state can be older than the command, or set by the caller
+        if lock_id in updated:
+            lock = self._locks[lock_id]
+            if lock.is_connected and lock.state in command.executed:
+                states.put_nowait(lock.state)
+                return True
+        # Webhooks can also arrive during the sync
+        return was_reported()
 
     def is_unlocked(self, lock_id: int) -> bool:
         """Return whether a lock is unlocked."""

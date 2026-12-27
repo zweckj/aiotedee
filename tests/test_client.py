@@ -97,6 +97,22 @@ def test_webhook_silently_ignored_messages(local_client, event, data):
     assert local_client._locks[1].state == TedeeLockState.LOCKED
 
 
+async def test_own_session_is_closed():
+    """A client only closes a session that it created."""
+    with patch.object(
+        ClientSession, "close", autospec=True, side_effect=ClientSession.close
+    ) as close:
+        async with TedeeCloudClient(personal_token="key"):
+            close.assert_not_called()
+        close.assert_awaited_once()
+
+        async with ClientSession() as session:
+            close.reset_mock()
+            async with TedeeCloudClient(personal_token="key", session=session):
+                pass
+            close.assert_not_called()
+
+
 # =============================================================================
 # TedeeLocalClient
 # =============================================================================

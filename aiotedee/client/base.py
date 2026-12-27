@@ -129,11 +129,16 @@ class TedeeClientBase:
 
     async def sync(self) -> None:
         """Synchronize lock states with the API."""
+        await self._sync_locks()
+
+    async def _sync_locks(self) -> set[int]:
+        """Synchronize lock states, and return the IDs of the updated locks."""
         _LOGGER.debug("Syncing locks")
         result = await self._fetch_sync()
         if result is None:
             raise TedeeClientException("No data returned from sync")
 
+        updated: set[int] = set()
         for lock_json in self._filter_by_bridge(result):
             lock_id: int = lock_json["id"]
             lock = self._locks.get(lock_id)
@@ -142,8 +147,10 @@ class TedeeClientBase:
             lock.update_from_api_response(
                 lock_json, include_settings=self._sync_includes_settings
             )
+            updated.add(lock_id)
 
         _LOGGER.debug("Locks synced successfully")
+        return updated
 
     # -- Lock operations -------------------------------------------------------
 
@@ -202,11 +209,11 @@ class TedeeClientBase:
         if command.executed.intersection(reported):
             return True
         try:
-            await self.sync()
+            updated = await self._sync_locks()
         except TedeeException:
             return False
-        lock = self._locks.get(lock_id)
-        return lock is not None and lock.state in command.executed
+        # Without an update, the state can be one that the caller expects already
+        return lock_id in updated and self._locks[lock_id].state in command.executed
 
     def is_unlocked(self, lock_id: int) -> bool:
         """Return whether a lock is unlocked."""

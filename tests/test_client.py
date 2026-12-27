@@ -363,6 +363,29 @@ async def test_unanswered_command_reported_by_webhook(local_client, method):
     r.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    ("method", "expected_state"),
+    [
+        ("lock", TedeeLockState.LOCKING),
+        ("unlock", TedeeLockState.UNLOCKING),
+        ("open", TedeeLockState.UNLOCKING),
+    ],
+)
+@pytest.mark.parametrize("reported", [[], [{**LOCK_LOCAL_JSON, "id": 2}]])
+async def test_unanswered_command_without_state_of_lock(
+    mock_api, local_client, method, expected_state, reported
+):
+    """A state that the caller set in advance doesn't confirm a command."""
+    local_client._locks[1] = TedeeLock(name="L", id=1, type=2, state=expected_state)
+    local_client._locks[2] = TedeeLock(name="M", id=2, type=2)
+    mock_api.get(f"{LOCAL_API_BASE}/lock", payload=reported)
+    mock_api.post(
+        re.compile(rf"{LOCAL_API_BASE}/lock/1/.*"), exception=True, repeat=True
+    )
+    with pytest.raises(TedeeNoResponseException):
+        await getattr(local_client, method)(1)
+
+
 async def test_unanswered_lock_command_without_state(local_client):
     """The error of the command is raised if the bridge doesn't answer at all."""
     local_client._locks[1] = TedeeLock(name="L", id=1, type=2)

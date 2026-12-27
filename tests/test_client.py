@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from contextlib import nullcontext
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -290,17 +291,60 @@ async def test_bridge_gets_one_request_at_a_time(mock_api, local_client, sleep):
     sleep.assert_not_awaited()
 
 
-@pytest.mark.parametrize("method", ["lock", "unlock", "open", "pull"])
 @pytest.mark.parametrize("error", [TimeoutError(), ServerDisconnectedError()])
-async def test_unanswered_lock_command_is_not_repeated(local_client, method, error):
-    """The command may have been executed, repeating it could open the door again."""
+@pytest.mark.parametrize(
+    ("method", "state", "executed"),
+    [
+        ("lock", TedeeLockState.LOCKING, True),
+        ("lock", TedeeLockState.LOCKED, True),
+        ("lock", TedeeLockState.UNLOCKED, False),
+        ("unlock", TedeeLockState.UNLOCKING, True),
+        ("unlock", TedeeLockState.UNLOCKED, True),
+        ("unlock", TedeeLockState.LOCKED, False),
+        ("open", TedeeLockState.UNLOCKING, True),
+        ("open", TedeeLockState.PULLED, True),
+        ("open", TedeeLockState.LOCKED, False),
+        ("pull", TedeeLockState.PULLING, True),
+        # the pull may be done already, or never have started
+        ("open", TedeeLockState.UNLOCKED, False),
+        ("pull", TedeeLockState.UNLOCKED, False),
+    ],
+)
+async def test_unanswered_lock_command(
+    mock_api, local_client, method, state, executed, error
+):
+    """It isn't sent again, which could open the door twice, but the state is checked."""
+    local_client._locks[12345] = TedeeLock(name="L", id=12345, type=2)
+    mock_api.get(
+        f"{LOCAL_API_BASE}/lock", payload=[{**LOCK_LOCAL_JSON, "state": state.value}]
+    )
+    request = ClientSession.request
+    commands = []
+
+    def fail_command(session, http_method, *args, **kwargs):
+        if http_method != "POST":
+            return request(session, http_method, *args, **kwargs)
+        commands.append(args)
+        raise error
+
+    with (
+        patch.object(ClientSession, "request", fail_command),
+        nullcontext() if executed else pytest.raises(TedeeDataUpdateException),
+    ):
+        await getattr(local_client, method)(12345)
+
+    assert len(commands) == 1
+    assert local_client.locks_dict[12345].state is state
+
+
+async def test_unanswered_lock_command_without_state(local_client):
+    """The error of the command is raised if the bridge doesn't answer at all."""
     local_client._locks[1] = TedeeLock(name="L", id=1, type=2)
     with (
-        patch.object(ClientSession, "request", AsyncMock(side_effect=error)) as request,
-        pytest.raises(TedeeDataUpdateException),
+        patch.object(ClientSession, "request", AsyncMock(side_effect=TimeoutError)),
+        pytest.raises(TedeeDataUpdateException, match="/lock/1/lock"),
     ):
-        await getattr(local_client, method)(1)
-    request.assert_awaited_once()
+        await local_client.lock(1)
 
 
 @pytest.mark.parametrize("status", [401, 406, 409, 429, 500])

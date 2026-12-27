@@ -6,19 +6,12 @@ import asyncio
 import hashlib
 import logging
 import time
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from http import HTTPMethod
 from typing import Any
 
 from yarl import URL
 
-from ..const import (
-    API_LOCAL_PORT,
-    API_LOCAL_VERSION,
-    LOCAL_REQUEST_DISTANCE,
-    NUM_RETRIES,
-)
+from ..const import API_LOCAL_PORT, API_LOCAL_VERSION, NUM_RETRIES
 from ..exceptions import (
     TedeeAuthException,
     TedeeClientException,
@@ -75,8 +68,9 @@ class TedeeLocalClient(TedeeClientBase):
         self._local_token = local_token
         self._local_ip = local_ip
         self._api_token_mode_plain = api_token_mode_plain
+        # The bridge handles one request at a time
         self._request_lock = asyncio.Lock()
-        self._last_request_at = float("-inf")
+        self._last_token_time = 0
         self._use_local_api: bool = bool(local_token and local_ip)
         self._local_api_base: str = (
             f"http://{local_ip}:{API_LOCAL_PORT}/{API_LOCAL_VERSION}"
@@ -217,18 +211,6 @@ class TedeeLocalClient(TedeeClientBase):
 
     # -- Local API infrastructure ----------------------------------------------
 
-    @asynccontextmanager
-    async def _bridge_available(self) -> AsyncIterator[None]:
-        """Wait until the bridge can take a request, it only handles one at a time."""
-        async with self._request_lock:
-            passed = time.monotonic() - self._last_request_at
-            if passed < LOCAL_REQUEST_DISTANCE:
-                await asyncio.sleep(LOCAL_REQUEST_DISTANCE - passed)
-            try:
-                yield
-            finally:
-                self._last_request_at = time.monotonic()
-
     async def _local_api_call(
         self,
         path: str,
@@ -251,7 +233,7 @@ class TedeeLocalClient(TedeeClientBase):
         for attempt in range(1, NUM_RETRIES + 1):
             try:
                 _LOGGER.debug("Local API call: %s %s", http_method, path)
-                async with self._bridge_available():
+                async with self._request_lock:
                     result = await http_request(
                         self._local_api_base + path,
                         http_method,
@@ -296,7 +278,9 @@ class TedeeLocalClient(TedeeClientBase):
         if self._api_token_mode_plain:
             token = self._local_token
         else:
-            ms = time.time_ns() // 1_000_000
+            # The bridge accepts every token only once
+            ms = max(time.time_ns() // 1_000_000, self._last_token_time + 1)
+            self._last_token_time = ms
             raw = f"{self._local_token}{ms}"
             token = hashlib.sha256(raw.encode()).hexdigest() + str(ms)
         return {"Content-Type": "application/json", "api_token": token}

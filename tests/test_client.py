@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -157,6 +158,18 @@ async def test_local_lock_operations(mock_api, local_client, method, expected_pa
     )
     mock_api.post(f"{LOCAL_API_BASE}{expected_path}", payload=None)
     await getattr(local_client, method)(1)
+
+
+@pytest.mark.parametrize(
+    ("method", "delay"), [("lock", 5), ("unlock", 5), ("open", 8), ("pull", 8)]
+)
+async def test_operations_wait_for_the_lock(mock_api, local_client, method, delay):
+    """Home Assistant refreshes right after a command, so the lock has to be done."""
+    local_client._locks[1] = TedeeLock(name="L", id=1, type=2, duration_pullspring=7)
+    mock_api.post(re.compile(".*"), status=204, body=b"")
+    with patch("aiotedee.client.base.asyncio.sleep", AsyncMock()) as sleep:
+        await getattr(local_client, method)(1)
+    sleep.assert_any_await(delay)
 
 
 async def test_local_lock_operation_failure_raises(mock_api, local_client):

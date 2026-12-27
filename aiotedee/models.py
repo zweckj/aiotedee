@@ -108,11 +108,12 @@ def _parse_lock_properties(
 
 def _parse_pull_spring_settings(data: dict) -> tuple[bool, bool, int]:
     """Extract pull-spring settings from an API response."""
-    device_settings: dict = data.get("deviceSettings", {})
+    device_settings: dict = data.get("deviceSettings") or {}
+    duration = device_settings.get("pullSpringDuration")
     return (
         bool(device_settings.get("pullSpringEnabled", False)),
         bool(device_settings.get("autoPullSpringEnabled", False)),
-        device_settings.get("pullSpringDuration", DEFAULT_PULLSPRING_DURATION),
+        DEFAULT_PULLSPRING_DURATION if duration is None else duration,
     )
 
 
